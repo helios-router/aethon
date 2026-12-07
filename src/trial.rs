@@ -115,6 +115,11 @@ fn load(directory: &Path) -> Result<Option<Value>> {
     }
     private(&path, false)?;
     let journal: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+    validate_journal(&journal)?;
+    Ok(Some(journal))
+}
+
+fn validate_journal(journal: &Value) -> Result<()> {
     if journal["version"] != 1
         || !journal["marker"].as_str().is_some_and(|marker| {
             marker
@@ -124,7 +129,7 @@ fn load(directory: &Path) -> Result<Option<Value>> {
     {
         return Err("invalid transaction journal".into());
     }
-    Ok(Some(journal))
+    Ok(())
 }
 
 fn plan_from(journal: &Value) -> Result<GuestPlan> {
@@ -138,6 +143,12 @@ fn plan_from(journal: &Value) -> Result<GuestPlan> {
             .try_into()?,
     )?
     .runtime_names(journal["marker"].as_str().ok_or("missing marker")?)
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn fuzz_journal(journal: &Value) -> Result<GuestPlan> {
+    validate_journal(journal)?;
+    plan_from(journal)
 }
 
 fn link<'a>(topology: &'a Value, name: &str) -> Option<&'a Value> {

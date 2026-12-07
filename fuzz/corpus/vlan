@@ -1,0 +1,3 @@
+2VLAN Dev name | VLAN ID
+Name-Type: VLAN_NAME_TYPE_PLUS_VID_NO_PAD
+eth0.40 | 40 | eth0

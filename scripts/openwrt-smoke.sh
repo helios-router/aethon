@@ -3,7 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=build/openwrt-smoke
 mkdir -p "$work/share"
-./scripts/build-router.sh aarch64-unknown-linux-musl
+if [[ ${1:-} != --ci ]]; then
+  ./scripts/build-router.sh aarch64-unknown-linux-musl
+fi
 cp build/router-binaries/aarch64-unknown-linux-musl/aethon "$work/share/aethon"
 cp tests/fixtures/ax88u-*.json "$work/share/"
 cat > "$work/share/nvram" <<'NVRAM'
@@ -69,6 +71,13 @@ if /tmp/aethon self-test >/tmp/aethon-error 2>&1; then exit 1; fi
 grep -F 'AP mode required' /tmp/aethon-error
 echo 'PASS: AP inventory and router-mode refusal'
 GUEST
+if [[ ${1:-} == --ci ]]; then
+  scripts/fetch-ci-assets.sh openwrt "$work/openwrt.bin"
+  cd "$work"
+  truncate -s 32M smoke.ext4
+  mkfs.ext4 -q -F -d share smoke.ext4
+  exec python3 ../../tests/openwrt_boot.py
+fi
 vm_image=localhost/aethon-openwrt-smoke:alpine-3.22-v1
 if ! podman image exists "$vm_image"; then
   mkdir -p "$work/container-context"

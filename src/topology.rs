@@ -41,7 +41,7 @@ pub fn survey(sysfs: &Path, vlan_config: &Path) -> Result<Value> {
     Ok(json!({"complete":true,"links":links,"bridges":bridges,"vlans":vlans}))
 }
 
-fn parse_vlans(config: &str) -> Result<Vec<Value>> {
+pub(crate) fn parse_vlans(config: &str) -> Result<Vec<Value>> {
     let mut lines = config.lines();
     if !lines
         .next()

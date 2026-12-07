@@ -62,3 +62,8 @@ collector and the checksum-verified download command.
 
 See [AX88U qualification](docs/ax88u-qualification.md) before any authorized
 hardware trial. Remote writes remain disabled.
+
+## Security and continuous integration
+
+See [SECURITY.md](SECURITY.md) and [CI and security qualification](docs/ci-security.md)
+for the build matrix, fuzzing, threat boundaries, and local test commands.
