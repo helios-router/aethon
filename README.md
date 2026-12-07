@@ -1,7 +1,9 @@
 # Aethon
 
-A read-only HTTPS management agent for HeliOS on ASUS access points. The
-initial target is the original RT-AX88U running Merlin 388 in AP mode.
+A vendor-neutral, read-only HTTPS management agent for HeliOS on access points
+and routers. The first supported hardware target is the original ASUS RT-AX88U
+running Merlin 388 in AP mode, with broader AP and router platform support
+planned.
 
 ## Build and test
 
