@@ -12,8 +12,8 @@ test -x "$linker"
 for target in "$@"; do
   case "$target" in
     aarch64-unknown-linux-musl) zig_target=aarch64-linux-musl; machine=AArch64; elf_class=ELF64; cpu= ;;
-    armv7-unknown-linux-musleabi) zig_target=arm-linux-musleabi; machine=ARM; elf_class=ELF32; cpu=-mcpu=generic+v7a ;;
-    armv7-unknown-linux-musleabihf) zig_target=arm-linux-musleabihf; machine=ARM; elf_class=ELF32; cpu=-mcpu=generic+v7a ;;
+    armv7-unknown-linux-musleabi) zig_target=arm-linux-musleabi; machine=ARM; elf_class=ELF32; cpu=-mcpu=cortex_a9 ;;
+    armv7-unknown-linux-musleabihf) zig_target=arm-linux-musleabihf; machine=ARM; elf_class=ELF32; cpu=-mcpu=cortex_a9 ;;
     x86_64-unknown-linux-musl) zig_target=x86_64-linux-musl; machine='Advanced Micro Devices X86-64'; elf_class=ELF64; cpu= ;;
     *) echo "Unsupported build target: $target" >&2; exit 2 ;;
   esac
@@ -28,6 +28,8 @@ for arg in "$@"; do
   # cc-rs uses Rust's triple; Zig needs the target spelling selected above.
   case "$arg" in
     "--target=$AETHON_RUST_TARGET") continue ;;
+    --target=arm-unknown-linux-musleabihf)
+      [[ "$AETHON_RUST_TARGET" != armv7-unknown-linux-musleabihf ]] || continue ;;
     -march=armv7-a) [[ -z "$AETHON_CPU" ]] || continue ;;
   esac
   args+=("$arg")

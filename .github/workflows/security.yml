@@ -1,6 +1,7 @@
 name: Security
 on:
   push:
+    branches-ignore: ['dependabot/**']
   pull_request:
   schedule: [{ cron: '29 4 * * 2' }]
   workflow_dispatch:

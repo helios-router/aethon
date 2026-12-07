@@ -6,6 +6,8 @@ on:
 permissions: {}
 jobs:
   scorecard:
+    # Private repositories require GitHub Code Security; do not report a false failure.
+    if: ${{ !github.event.repository.private || vars.AETHON_CODE_SECURITY == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: { contents: read, security-events: write }

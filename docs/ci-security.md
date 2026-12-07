@@ -19,14 +19,19 @@ localhost, synthetic data, or a no-NIC VM. No job requires access to an actual A
 | Scorecard | Repository security posture, scheduled and default-branch scan; SARIF kept in GitHub, no public publication |
 
 Dependency updates are scheduled weekly by Dependabot for Cargo and GitHub
-Actions. External actions use full commit hashes, checkout does not persist Git
+Actions. Dependabot branches run the pull-request checks once, rather than duplicating them on push. External actions use full commit hashes, checkout does not persist Git
 credentials, and build/test jobs use read-only tokens. The privileged namespace
 test is confined to an ephemeral GitHub-hosted runner and refuses a nonempty
 network namespace. Artifacts are test builds, not signed releases; CI does not
 deploy them.
 
 Enable GitHub Code Security and the dependency graph for a private repository
-before relying on CodeQL, dependency review and Scorecard SARIF. Enable secret
+before relying on CodeQL, dependency review and Scorecard SARIF. Until then,
+those jobs skip explicitly on private repositories; set the repository Actions
+variable `AETHON_CODE_SECURITY=true` only after enabling the licensed features.
+Public repositories run them automatically. RustSec, the PR diff guard, fuzzing,
+and all build and isolation checks remain mandatory regardless of visibility
+or PR author. Enable secret
 scanning/push protection where available. On the default branch, require PRs,
 review of security-sensitive paths, the CI matrix and security checks, and
 dismiss stale approvals; do not give CI a bypass. The first PR introducing
