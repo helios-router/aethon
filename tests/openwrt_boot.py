@@ -32,7 +32,7 @@ try:
                     process.stdin.write(b"\n")
                     process.stdin.flush()
                     entered = True
-                if not started and b"root@OpenWrt:" in output and b"#" in output:
+                if not started and re.search(rb"root@[^:\r\n]+:[^#\r\n]*#", output):
                     process.stdin.write(b"mount -o ro /dev/vda /mnt && sh /mnt/test.sh; echo AETHON_SMOKE_RESULT=$?\n")
                     process.stdin.flush()
                     started = True
