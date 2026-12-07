@@ -1,0 +1,17 @@
+{
+  "api": 1,
+  "model": "RT-AX88U",
+  "firmwareBuild": "388.13",
+  "radios": ["eth6", "eth7"],
+  "ssidSlots": [{"slot": "wl0.1", "interface": "wl0.1", "enabled": true}],
+  "topology": {
+    "complete": true,
+    "links": [
+      {"name": "eth0", "master": "br0", "carrier": true},
+      {"name": "wl0.1", "master": "br0"},
+      {"name": "br0", "master": null}
+    ],
+    "bridges": [{"name": "br0", "members": ["eth0", "wl0.1"]}],
+    "vlans": []
+  }
+}

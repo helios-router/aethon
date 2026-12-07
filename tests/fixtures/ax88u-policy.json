@@ -1,0 +1,5 @@
+{
+  "managementVlan": 30,
+  "uplink": "eth0",
+  "guestAssignments": [{"slot": "wl0.1", "vlan": 50}]
+}

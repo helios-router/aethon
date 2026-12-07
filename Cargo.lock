@@ -7,6 +7,7 @@ name = "aethon"
 version = "0.1.0"
 dependencies = [
  "httparse",
+ "libc",
  "ring",
  "rustls",
  "serde_json",

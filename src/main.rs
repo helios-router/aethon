@@ -1,4 +1,11 @@
 //! Read-only Merlin management agent. All firmware queries are local and fixed.
+mod kernel;
+mod planner;
+mod topology;
+mod transaction;
+mod trial;
+
+use ring::rand::{SecureRandom, SystemRandom};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     ServerConfig, ServerConnection, StreamOwned,
@@ -8,8 +15,8 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpListener},
-    os::unix::fs::MetadataExt,
-    process::Command,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,26 +28,174 @@ fn inventory(mut get: impl FnMut(&str) -> Result<String>) -> Result<Value> {
     if get("sw_mode")? != "3" {
         return Err("AP mode required".into());
     }
-    if get("firmver")? != "3.0.0.4" || get("buildno")? != "388" {
+    let build = get("buildno")?;
+    let supported_build = build == "388"
+        || build.strip_prefix("388.").is_some_and(|revision| {
+            !revision.is_empty() && revision.bytes().all(|c| c.is_ascii_digit())
+        });
+    if get("firmver")? != "3.0.0.4" || !supported_build {
         return Err("388 firmware required".into());
     }
     Ok(
-        json!({"api":1,"model":get("productid")?,"revision":get("extendno")?,
+        json!({"api":1,"model":get("productid")?,"revision":get("extendno")?,"firmwareBuild":build,
         "radios":get("wl_ifnames")?.split_whitespace().collect::<Vec<_>>(),
         "lanMembers":get("lan_ifnames")?.split_whitespace().collect::<Vec<_>>() }),
     )
 }
 
-fn survey() -> Result<Value> {
-    inventory(|key| {
-        let out = Command::new("/usr/sbin/nvram")
-            .args(["get", key])
-            .output()?;
-        if !out.status.success() || out.stdout.len() > 4096 {
-            return Err("nvram read failed".into());
+fn nvram(key: &str) -> Result<String> {
+    let out = kernel::command("/bin/nvram", &["get", key])?;
+    if out.len() > 4096 {
+        return Err("nvram read failed".into());
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+// Fixed firmware slots and nonsecret fields; never read the Wi-Fi or RADIUS keys.
+fn ssid_slots(mut get: impl FnMut(&str) -> Result<String>) -> Vec<Value> {
+    let mut slots = Vec::new();
+    for radio in 0..2 {
+        for bss in 0..4 {
+            let slot = if bss == 0 {
+                format!("wl{radio}")
+            } else {
+                format!("wl{radio}.{bss}")
+            };
+            let interface = get(&format!("{slot}_ifname"))
+                .ok()
+                .filter(|name| !name.is_empty());
+            let ssid = get(&format!("{slot}_ssid"))
+                .ok()
+                .filter(|name| !name.is_empty());
+            if ssid.is_none() && interface.is_none() {
+                continue;
+            }
+            slots.push(json!({
+                "slot":slot,
+                "interface":interface,
+                "ssid":ssid,
+                "enabled":get(&format!("{slot}_bss_enabled")).ok().and_then(|v| match v.as_str() {
+                    "1" => Some(true), "0" => Some(false), _ => None
+                }),
+                "authentication":get(&format!("{slot}_auth_mode_x")).ok().filter(|v| !v.is_empty()),
+            }));
         }
-        Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
-    })
+    }
+    slots
+}
+
+fn parse_associations(output: &str) -> Result<Vec<String>> {
+    let mut clients = Vec::new();
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let mac = fields
+            .next()
+            .filter(|field| *field == "assoclist")
+            .and_then(|_| fields.next())
+            .ok_or("invalid association record")?;
+        if fields.next().is_some()
+            || mac.len() != 17
+            || !mac
+                .split(':')
+                .all(|octet| octet.len() == 2 && octet.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err("invalid association MAC".into());
+        }
+        let mac = mac.to_ascii_lowercase();
+        if !clients.contains(&mac) {
+            clients.push(mac);
+        }
+    }
+    Ok(clients)
+}
+
+fn wireless_query(interface: &str, query: &str) -> Result<String> {
+    let out = kernel::command("/usr/sbin/wl", &["-i", interface, query])?;
+    if out.len() > 16384 {
+        return Err("wireless query failed".into());
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+fn client_inventory(
+    observed: &Value,
+    mut query: impl FnMut(&str, &str) -> Result<String>,
+) -> Value {
+    let mut interfaces = Vec::new();
+    let mut clients = Vec::new();
+    let mut complete = true;
+    // Physical radios come from firmware; only a fixed set of guest BSS names is allowed.
+    let radios = observed["radios"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let members = observed["lanMembers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let mut names: Vec<&str> = radios
+        .filter(|name| {
+            name.strip_prefix("eth").is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix.len() <= 2
+                    && suffix.bytes().all(|c| c.is_ascii_digit())
+            })
+        })
+        .collect();
+    let guest_slots = observed["ssidSlots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|slot| slot["enabled"] == true)
+        .filter_map(|slot| slot["interface"].as_str());
+    for name in members.chain(guest_slots) {
+        if matches!(
+            name,
+            "wl0.1" | "wl0.2" | "wl0.3" | "wl1.1" | "wl1.2" | "wl1.3"
+        ) && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    for interface in names {
+        let associations = query(interface, "assoclist").and_then(|out| parse_associations(&out));
+        let isolated = query(interface, "ap_isolate")
+            .ok()
+            .and_then(|value| match value.as_str() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+        let available = associations.is_ok();
+        if let Ok(macs) = associations {
+            clients.extend(
+                macs.into_iter()
+                    .map(|mac| json!({"mac":mac,"interface":interface,"vlan":null})),
+            );
+        } else {
+            complete = false;
+        }
+        interfaces.push(
+            json!({"interface":interface,"associationAvailable":available,"apIsolate":isolated}),
+        );
+    }
+    json!({"api":1,"complete":complete && !interfaces.is_empty(),"interfaces":interfaces,"clients":clients})
+}
+
+fn survey() -> Result<Value> {
+    let mut observed = inventory(nvram)?;
+    observed["ssidSlots"] = json!(ssid_slots(nvram));
+    observed["wirelessClients"] = client_inventory(&observed, wireless_query);
+    observed["topology"] = topology::survey(
+        Path::new("/sys/class/net"),
+        Path::new("/proc/net/vlan/config"),
+    )
+    .unwrap_or_else(|_| json!({"complete":false}));
+    Ok(observed)
 }
 
 fn verifier(token: &[u8]) -> String {
@@ -49,6 +204,38 @@ fn verifier(token: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Generate controller-side credentials in a new private directory.
+fn keygen(directory: &Path) -> Result<()> {
+    let mut random = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| "secure random generation failed")?;
+    let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    fs::DirBuilder::new().mode(0o700).create(directory)?;
+    let result = (|| -> Result<()> {
+        for (name, value) in [
+            ("token", token.clone()),
+            ("token.sha256", verifier(token.as_bytes())),
+        ] {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.join(name))?;
+            file.write_all(value.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(directory.join("token"));
+        let _ = fs::remove_file(directory.join("token.sha256"));
+        let _ = fs::remove_dir(directory);
+    }
+    result
 }
 
 fn route(data: &[u8], token: &[u8], read: impl FnOnce() -> Result<Value>) -> (u16, Value) {
@@ -69,12 +256,16 @@ fn route(data: &[u8], token: &[u8], read: impl FnOnce() -> Result<Value>) -> (u1
         return (401, json!("unauthorized"));
     }
     match (req.method, req.path) {
-        (Some("GET"), Some("/v1/capabilities")) => {
-            (200, json!({"api":1,"permissions":["inventory:read"]}))
-        }
+        (Some("GET"), Some("/v1/capabilities")) => (
+            200,
+            json!({"api":1,"permissions":["inventory:read"],"assignmentMethods":[],"writeSupported":false,"clientDiscovery":true}),
+        ),
         (Some("GET"), Some("/v1/inventory")) => read()
             .map(|v| (200, v))
             .unwrap_or_else(|_| (503, json!("inventory unavailable"))),
+        (Some("GET"), Some("/v1/clients")) => read()
+            .map(|v| (200, v["wirelessClients"].clone()))
+            .unwrap_or_else(|_| (503, json!("client inventory unavailable"))),
         _ => (404, json!("unknown operation")),
     }
 }
@@ -92,8 +283,78 @@ fn run() -> Result<()> {
         println!("{}", survey()?);
         return Ok(());
     }
+    if let [command, directory] = a.as_slice() {
+        if command == "keygen" {
+            return keygen(Path::new(directory));
+        }
+    }
+    if let [command, observed, policy, slot, vlan] = a.as_slice() {
+        if command == "plan-ssid" || command == "simulate-ssid" {
+            let observed = serde_json::from_str(&fs::read_to_string(observed)?)?;
+            let policy = serde_json::from_str(&fs::read_to_string(policy)?)?;
+            let vlan = vlan.parse()?;
+            let output = if command == "simulate-ssid" {
+                let plan = planner::prepare(&observed, &policy, slot, vlan)?;
+                transaction::simulate(&observed, &plan)?
+            } else {
+                planner::guest_vlan(&observed, &policy, slot, vlan)?
+            };
+            println!("{output}");
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "lab")]
+    if let [command, directory, seconds] = a.as_slice() {
+        if command == "lab-trial" {
+            println!(
+                "{}",
+                trial::lab_stage(Path::new(directory), seconds.parse()?, 50)?
+            );
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "lab")]
+    if let [command, directory, seconds, vlan] = a.as_slice() {
+        if command == "lab-trial" {
+            println!(
+                "{}",
+                trial::lab_stage(Path::new(directory), seconds.parse()?, vlan.parse()?)?
+            );
+            return Ok(());
+        }
+    }
+    match a.as_slice() {
+        [command, address] if command == "uplink-proof" => {
+            println!("{}", kernel::uplink_proof(address.parse()?)?);
+            return Ok(());
+        }
+        [command, directory] if command == "trial-status" => {
+            println!("{}", trial::status(Path::new(directory))?);
+            return Ok(());
+        }
+        [command, directory] if command == "recover-ssid" => {
+            return trial::recover(Path::new(directory));
+        }
+        [command, directory, marker] if command == "trial-watchdog" => {
+            return trial::watchdog(Path::new(directory), marker);
+        }
+        [command, directory, policy, slot, vlan, seconds] if command == "trial-ssid" => {
+            println!(
+                "{}",
+                trial::stage(
+                    Path::new(directory),
+                    Path::new(policy),
+                    slot,
+                    vlan.parse()?,
+                    seconds.parse()?
+                )?
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     if a.len() != 6 || a[0] != "serve" {
-        return Err("usage: aethon self-test | serve BIND_IP:PORT CONTROLLER_IP CERT_PEM KEY_PEM TOKEN_SHA256_FILE".into());
+        return Err("usage: aethon self-test | keygen NEW_DIRECTORY | plan-ssid INVENTORY POLICY SLOT VLAN | simulate-ssid INVENTORY POLICY SLOT VLAN | uplink-proof CONTROLLER_IP | trial-ssid STATE_DIR POLICY SLOT VLAN SECONDS | trial-status STATE_DIR | recover-ssid STATE_DIR | serve BIND_IP:PORT CONTROLLER_IP CERT_PEM KEY_PEM TOKEN_SHA256_FILE".into());
     }
     let bind: SocketAddr = a[1].parse()?;
     let peer: IpAddr = a[2].parse()?;
@@ -109,7 +370,11 @@ fn run() -> Result<()> {
     private(&a[5])?;
     let secret = fs::read_to_string(&a[5])?;
     let token = secret.trim_end();
-    if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if token.len() != 64
+        || !token
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
         return Err("expected a lowercase SHA-256 token verifier".into());
     }
     let certs =
@@ -182,11 +447,79 @@ mod tests {
         );
     }
     #[test]
+    fn authenticated_requests_cannot_write() {
+        let token = verifier(b"secret");
+        for (method, path) in [
+            ("POST", "/v1/assignments/stage"),
+            ("POST", "/v1/transactions/example/confirm"),
+            ("POST", "/v1/grants"),
+            ("PUT", "/v1/inventory"),
+            ("DELETE", "/v1/inventory"),
+        ] {
+            let request =
+                format!("{method} {path} HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n");
+            assert_eq!(
+                route(request.as_bytes(), token.as_bytes(), || panic!()).0,
+                404,
+                "{method} {path}"
+            );
+        }
+    }
+    #[test]
+    fn association_inventory_handles_partial_failure() {
+        let observed =
+            json!({"radios":["eth6","eth7"],"lanMembers":["eth0","eth6","eth7","wl0.1"]});
+        let result = client_inventory(&observed, |interface, request| match (interface, request) {
+            ("eth6", "assoclist") => {
+                Ok("assoclist 02:00:00:00:00:01\nassoclist 02:00:00:00:00:01".into())
+            }
+            ("eth7", "assoclist") => Err("driver failed".into()),
+            ("wl0.1", "assoclist") => Ok("".into()),
+            (_, "ap_isolate") => Ok("1".into()),
+            _ => panic!("unexpected query {interface} {request}"),
+        });
+        assert_eq!(result["complete"], false);
+        assert_eq!(
+            result["clients"],
+            json!([{"mac":"02:00:00:00:00:01","interface":"eth6","vlan":null}])
+        );
+        assert_eq!(result["interfaces"].as_array().unwrap().len(), 3);
+        assert!(parse_associations("assoclist invalid").is_err());
+    }
+
+    #[test]
     fn refuses_router() {
         assert!(inventory(|k| {
             assert_eq!(k, "sw_mode");
             Ok("1".into())
         })
         .is_err());
+    }
+    #[test]
+    fn accepts_388_firmware_family() {
+        for (build, supported) in [
+            ("388", true),
+            ("388.13", true),
+            ("3880", false),
+            ("388.", false),
+            ("388.test", false),
+            ("386.13", false),
+            ("3006", false),
+        ] {
+            let result = inventory(|key| {
+                Ok(match key {
+                    "sw_mode" => "3",
+                    "firmver" => "3.0.0.4",
+                    "buildno" => build,
+                    "productid" => "RT-AX88U",
+                    "extendno" => "0",
+                    "wl_ifnames" => "eth1 eth2",
+                    "lan_ifnames" => "eth1 eth2 eth3",
+                    _ => panic!("unexpected NVRAM key: {key}"),
+                }
+                .into())
+            });
+            assert_eq!(result.is_ok(), supported, "build {build}");
+        }
     }
 }
