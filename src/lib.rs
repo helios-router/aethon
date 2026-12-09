@@ -1,6 +1,8 @@
-//! Read-only Merlin management agent. All firmware queries are local and fixed.
+//! Read-only router management agent. All firmware queries are local and fixed.
+//! Asuswrt-Merlin 388 in AP mode is qualified; other platforms are untested.
 mod kernel;
 mod planner;
+mod platform;
 mod setup;
 mod topology;
 mod transaction;
@@ -25,27 +27,38 @@ use subtle::ConstantTimeEq;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn inventory(mut get: impl FnMut(&str) -> Result<String>) -> Result<Value> {
-    if get("sw_mode")? != "3" {
-        return Err("AP mode required".into());
-    }
+/// Asuswrt (Merlin or stock) identity from NVRAM. Only Merlin 388 in AP mode
+/// is qualified; anything else is reported, marked unqualified.
+fn inventory(
+    platform: platform::Platform,
+    mut get: impl FnMut(&str) -> Result<String>,
+) -> Result<Value> {
+    let mode = get("sw_mode")?;
     let build = get("buildno")?;
     let supported_build = build == "388"
         || build.strip_prefix("388.").is_some_and(|revision| {
             !revision.is_empty() && revision.bytes().all(|c| c.is_ascii_digit())
         });
-    if get("firmver")? != "3.0.0.4" || !supported_build {
-        return Err("388 firmware required".into());
-    }
+    let qualified = platform == platform::Platform::Merlin
+        && mode == "3"
+        && get("firmver")? == "3.0.0.4"
+        && supported_build;
+    let mode = match mode.as_str() {
+        "1" => Some("router"),
+        "2" => Some("repeater"),
+        "3" => Some("ap"),
+        "4" => Some("media-bridge"),
+        _ => None,
+    };
     Ok(
-        json!({"api":1,"model":get("productid")?,"revision":get("extendno")?,"firmwareBuild":build,
+        json!({"api":1,"qualified":qualified,"mode":mode,"model":get("productid")?,"revision":get("extendno")?,"firmwareBuild":build,
         "radios":get("wl_ifnames")?.split_whitespace().collect::<Vec<_>>(),
         "lanMembers":get("lan_ifnames")?.split_whitespace().collect::<Vec<_>>() }),
     )
 }
 
 fn nvram(key: &str) -> Result<String> {
-    let out = kernel::command("/bin/nvram", &["get", key])?;
+    let out = kernel::command(&kernel::tool("nvram")?, &["get", key])?;
     if out.len() > 4096 {
         return Err("nvram read failed".into());
     }
@@ -188,14 +201,53 @@ fn client_inventory(
 }
 
 fn survey() -> Result<Value> {
-    let mut observed = inventory(nvram)?;
-    observed["ssidSlots"] = json!(ssid_slots(nvram));
-    observed["wirelessClients"] = client_inventory(&observed, wireless_query);
-    observed["topology"] = topology::survey(
-        Path::new("/sys/class/net"),
-        Path::new("/proc/net/vlan/config"),
-    )
-    .unwrap_or_else(|_| json!({"complete":false}));
+    use platform::Platform;
+    let platform = platform::detect();
+    let mut observed = match platform {
+        Platform::Merlin | Platform::Asuswrt => {
+            let mut observed = inventory(platform, nvram)?;
+            observed["ssidSlots"] = json!(ssid_slots(nvram));
+            observed["wirelessClients"] = client_inventory(&observed, wireless_query);
+            observed
+        }
+        Platform::PfSense | Platform::FreeBsd => platform::freebsd_survey(platform)?,
+        // Broadcom DD-WRT has no nl80211; it shares Asuswrt's wl and NVRAM layout.
+        Platform::DdWrt if kernel::tool("iw").is_err() => {
+            let text = |key: &str| nvram(key).ok().filter(|v| !v.is_empty());
+            let radios = text("wl_ifnames").unwrap_or_else(|| {
+                (0..3)
+                    .filter_map(|r| text(&format!("wl{r}_ifname")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            let mut observed = json!({
+                "model": text("DD_BOARD"), "revision": text("os_version"), "firmwareBuild": text("os_version"),
+                "mode": text("wl0_mode"),
+                "radios": radios.split_whitespace().collect::<Vec<_>>(),
+                "lanMembers": text("lan_ifnames").unwrap_or_default().split_whitespace().collect::<Vec<_>>(),
+            });
+            observed["ssidSlots"] = json!(ssid_slots(nvram));
+            observed["wirelessClients"] = client_inventory(&observed, wireless_query);
+            observed
+        }
+        _ => platform::linux_survey(platform, platform::nvram)?,
+    };
+    observed["api"] = json!(1);
+    observed["platform"] = json!(platform.id());
+    observed["platformName"] = json!(platform.name());
+    if !observed["qualified"].is_boolean() {
+        observed["qualified"] = json!(false);
+    }
+    if observed.get("topology").is_none() {
+        observed["topology"] = topology::survey(
+            Path::new("/sys/class/net"),
+            Path::new("/proc/net/vlan/config"),
+        )
+        .unwrap_or_else(|_| json!({"complete":false}));
+    }
+    if observed.get("lanMembers").is_none() {
+        observed["lanMembers"] = json!(platform::lan_members(&observed["topology"]));
+    }
     Ok(observed)
 }
 
@@ -571,25 +623,36 @@ mod tests {
     }
 
     #[test]
-    fn refuses_router() {
-        assert!(inventory(|k| {
-            assert_eq!(k, "sw_mode");
-            Ok("1".into())
+    fn router_mode_is_reported_unqualified() {
+        let result = inventory(platform::Platform::Merlin, |k| {
+            Ok(match k {
+                "sw_mode" => "1",
+                "buildno" => "388.13",
+                "productid" => "RT-AX88U",
+                "extendno" => "0",
+                "wl_ifnames" => "eth6 eth7",
+                "lan_ifnames" => "eth1",
+                _ => panic!("unexpected NVRAM key: {k}"),
+            }
+            .into())
         })
-        .is_err());
+        .unwrap();
+        assert_eq!(result["qualified"], false);
+        assert_eq!(result["mode"], "router");
     }
     #[test]
-    fn accepts_388_firmware_family() {
-        for (build, supported) in [
-            ("388", true),
-            ("388.13", true),
-            ("3880", false),
-            ("388.", false),
-            ("388.test", false),
-            ("386.13", false),
-            ("3006", false),
+    fn qualifies_only_merlin_388_ap_mode() {
+        for (platform, build, qualified) in [
+            (platform::Platform::Merlin, "388", true),
+            (platform::Platform::Merlin, "388.13", true),
+            (platform::Platform::Merlin, "3880", false),
+            (platform::Platform::Merlin, "388.", false),
+            (platform::Platform::Merlin, "388.test", false),
+            (platform::Platform::Merlin, "386.13", false),
+            (platform::Platform::Merlin, "3006", false),
+            (platform::Platform::Asuswrt, "388", false),
         ] {
-            let result = inventory(|key| {
+            let result = inventory(platform, |key| {
                 Ok(match key {
                     "sw_mode" => "3",
                     "firmver" => "3.0.0.4",
@@ -601,8 +664,10 @@ mod tests {
                     _ => panic!("unexpected NVRAM key: {key}"),
                 }
                 .into())
-            });
-            assert_eq!(result.is_ok(), supported, "build {build}");
+            })
+            .unwrap();
+            assert_eq!(result["qualified"], qualified, "{platform:?} build {build}");
+            assert_eq!(result["mode"], "ap");
         }
     }
 }
