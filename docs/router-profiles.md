@@ -9,7 +9,7 @@ Run this inside the router's SSH session once the script is published on the
 initial-agent branch:
 
 ```sh
-sh -c 'set -eu; umask 077; d=/tmp/aethon-profile.$$; mkdir "$d"; trap "rm -f \"$d/profile.sh\"; rmdir \"$d\"" 0; u=https://raw.githubusercontent.com/helios-router/aethon/initial-agent/scripts/router-profile.sh; curl -fsSL "$u" -o "$d/profile.sh" || wget -q -O "$d/profile.sh" "$u"; printf "%s  %s\n" c32125a9a7bb8c708856eb3954d665847985207393412fe3e1b739f76029421d "$d/profile.sh" | sha256sum -c - >&2; sh "$d/profile.sh"'
+sh -c 'set -eu; umask 077; d=/tmp/aethon-profile.$$; mkdir "$d"; trap "rm -f \"$d/profile.sh\"; rmdir \"$d\"" 0; u=https://raw.githubusercontent.com/helios-router/aethon/v0.1.0-alpha.1/scripts/router-profile.sh; curl -fsSL "$u" -o "$d/profile.sh" || wget -q -O "$d/profile.sh" "$u"; printf "%s  %s\n" c32125a9a7bb8c708856eb3954d665847985207393412fe3e1b739f76029421d "$d/profile.sh" | sha256sum -c - >&2; sh "$d/profile.sh"'
 ```
 
 This requires either curl or wget and sha256sum. The checksum is for the

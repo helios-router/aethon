@@ -27,6 +27,7 @@ jobs:
       - run: cargo build --release --locked
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
       - run: python3 tests/tls_integration.py build/release/aethon
+      - run: python3 tests/setup_integration.py build/release/aethon
   namespace:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

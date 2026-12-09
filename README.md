@@ -26,18 +26,41 @@ Prebuilt binaries cover aarch64, armv7 (soft- and hard-float) and x86-64 musl;
 see [router build targets](docs/build-targets.md) for what each one has been
 tested on.
 
-## Install a prerelease
+## Set up an access point
 
-Download the binary for your CPU and `SHA256SUMS` from the
-[releases page](https://github.com/helios-router/aethon/releases), then verify
-both the checksum and the GitHub build provenance before copying it to the
-router:
+The easiest way is from HeliOS: in Photosphere open **Hardware**, add the
+access point, and choose **Set up** under *Aethon & Wi-Fi authorization*.
+Photosphere shows a single command to paste into an SSH session on the AP.
+It downloads the pinned release binary, checks its SHA-256 and runs
+`aethon setup`, which:
+
+- generates the TLS key and a self-signed certificate on the AP (the private
+  key never leaves it);
+- installs the binary, key and the controller's token *verifier* (never the
+  token itself) into a private directory such as `/jffs/aethon`;
+- starts the agent under a small supervisor that logs to syslog as `aethon`
+  and, on Asuswrt-Merlin, adds a tagged line to `/jffs/scripts/services-start`
+  so it starts at boot;
+- prints the certificate fingerprint to paste back into Photosphere.
+
+Running the command again (for example after changing the port) replaces the
+previous setup and restarts the agent. The management port defaults to 9443,
+because Asuswrt serves its own HTTPS page on 8443.
+
+To set up without HeliOS's command, download the binary for your CPU and
+`SHA256SUMS` from the [releases page](https://github.com/helios-router/aethon/releases),
+verify the checksum and the GitHub build provenance:
 
     sha256sum -c --ignore-missing SHA256SUMS
     gh attestation verify aethon-aarch64-unknown-linux-musl --repo helios-router/aethon
 
-There is no installer or boot integration yet: start `aethon serve` yourself
-(see below) and pair it with HeliOS as described in its documentation.
+then copy it to the AP and run, with HeliOS's address on the AP's management
+network and the AP's own address:
+
+    ./aethon-aarch64-unknown-linux-musl setup --start --boot /jffs/aethon HELIOS_IP AP_IP[:PORT]
+
+Without `--verifier` the AP generates the bearer token and prints it once,
+along with the address, port and fingerprint for Photosphere's Pair dialog.
 
 ## Build and test
 
@@ -51,6 +74,7 @@ for per-target qualification and local build instructions.
 ## Development interface
 
     aethon self-test
+    aethon setup [--verifier HEX] [--replace] [--start] [--boot] DIRECTORY CONTROLLER_IP AP_IP[:PORT]
     aethon keygen NEW_DIRECTORY
     aethon serve BIND_IP:PORT CONTROLLER_IP CERT_PEM KEY_PEM TOKEN_SHA256_FILE
 
@@ -60,7 +84,7 @@ GET /v1/capabilities and GET /v1/inventory require an Authorization header
 with a Bearer token. Inventory checks AP mode and the 388 firmware family,
 then reports model, revision, and interface lists.
 
-For a development pairing, run `aethon keygen NEW_DIRECTORY` on the controller.
+For a fully manual pairing, run `aethon keygen NEW_DIRECTORY` on the controller.
 It generates a random 256-bit hex bearer token and its verifier in private
 files named `token` and `token.sha256`. The target directory must be new.
 Keep the token on the controller. On the AP supply the lowercase SHA-256
@@ -69,8 +93,8 @@ and PEM private key owner-only. The controller must verify the server
 certificate before sending its token. Restart the process to change credentials.
 The development server expects a manually provisioned certificate and key.
 
-The signed installer, single-use enrollment, boot integration, Photosphere
-client and hardware qualification are future milestones.
+Single-use enrollment, OpenWrt boot integration and broader hardware
+qualification are future milestones.
 
 See [management API design](docs/management-api.md) and [HeliOS handoff](docs/helios-handoff.md) for architecture and implementation status.
 

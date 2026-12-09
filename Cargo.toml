@@ -1,6 +1,6 @@
 [package]
 name = "aethon"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2021"
 description = "Read-only HTTPS management agent for HeliOS on access points and routers"
 license = "GPL-3.0-or-later"
