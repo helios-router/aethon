@@ -22,8 +22,12 @@ Dependency updates are scheduled weekly by Dependabot for Cargo and GitHub
 Actions. Dependabot branches run the pull-request checks once, rather than duplicating them on push. External actions use full commit hashes, checkout does not persist Git
 credentials, and build/test jobs use read-only tokens. The privileged namespace
 test is confined to an ephemeral GitHub-hosted runner and refuses a nonempty
-network namespace. Artifacts are test builds, not signed releases; CI does not
-deploy them.
+network namespace. CI artifacts are test builds; CI does not deploy them.
+Pushing a `v*` tag runs the full CI on the tagged commit; its release job then
+checks that the tag matches the Cargo version, verifies each
+binary's checksum and publishes GitHub build provenance, then creates a draft
+release with the binaries and `SHA256SUMS` for a maintainer to review and
+publish.
 
 Enable GitHub Code Security and the dependency graph for a private repository
 before relying on CodeQL, dependency review and Scorecard SARIF. Until then,

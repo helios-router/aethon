@@ -5,6 +5,40 @@ and routers. The first supported hardware target is the original ASUS RT-AX88U
 running Merlin 388 in AP mode, with broader AP and router platform support
 planned.
 
+> **Status: alpha.** Aethon is experimental and intended for testers and
+> contributors, not production networks. The management API is read-only, but
+> the agent runs as root on your router and the local `trial-*` commands change
+> live bridges, VLANs and wireless interfaces. Only run them on hardware you can
+> recover through a console or reset. Do not expose the management port to the
+> internet or to untrusted networks. Expect breaking changes between alphas.
+
+## Supported hardware
+
+| Platform | Status |
+| --- | --- |
+| ASUS RT-AX88U (original), Asuswrt-Merlin 388, AP mode | Read-only API and single-uplink guest VLAN trials qualified on one unit |
+| Other Merlin 388 models | Untested. Router profiles welcome (see below) |
+| OpenWrt | Binary boots in an ARM64 OpenWrt VM; no backend yet |
+| Stock ASUS 388 firmware | Untested |
+| Router (non-AP) mode, MIPS CPUs | Not supported |
+
+Prebuilt binaries cover aarch64, armv7 (soft- and hard-float) and x86-64 musl;
+see [router build targets](docs/build-targets.md) for what each one has been
+tested on.
+
+## Install a prerelease
+
+Download the binary for your CPU and `SHA256SUMS` from the
+[releases page](https://github.com/helios-router/aethon/releases), then verify
+both the checksum and the GitHub build provenance before copying it to the
+router:
+
+    sha256sum -c --ignore-missing SHA256SUMS
+    gh attestation verify aethon-aarch64-unknown-linux-musl --repo helios-router/aethon
+
+There is no installer or boot integration yet: start `aethon serve` yourself
+(see below) and pair it with HeliOS as described in its documentation.
+
 ## Build and test
 
     cargo test --locked
@@ -69,3 +103,7 @@ hardware trial. Remote writes remain disabled.
 
 See [SECURITY.md](SECURITY.md) and [CI and security qualification](docs/ci-security.md)
 for the build matrix, fuzzing, threat boundaries, and local test commands.
+
+## License
+
+Aethon is free software under the [GNU General Public License v3.0 or later](LICENSE).

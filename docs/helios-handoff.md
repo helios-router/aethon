@@ -89,7 +89,7 @@ Physical qualification on AX88U Merlin 388.13 demonstrated wl1.1 -> VLAN
 ARP and IPv6 neighbor/RA traffic. Manual rollback passed; automatic
 rollback did not. Do not promote write capability. The controller must
 show verified forwarding separately from the watchdog/recovery status.
-Owner's production intent is RippsJail -> IoT VLAN 40, with a site-specific
+Owner's production intent is ExampleIoT -> IoT VLAN 40, with a site-specific
 Strict Quad9 DNS profile; Strict VLAN 50 is a test destination only.
 
 Updated watchdog ran successfully on hardware for a 60-second unloaded

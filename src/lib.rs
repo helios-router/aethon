@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
     sync::Arc,
@@ -287,9 +287,83 @@ fn route(data: &[u8], token: &[u8], read: impl FnOnce() -> Result<Value>) -> (u1
 }
 
 fn private(path: &str) -> Result<()> {
-    if fs::metadata(path)?.mode() & 0o077 != 0 {
+    let meta = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no arguments or memory side effects.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err("private files must be owner-owned regular files, not symlinks".into());
+    }
+    if meta.mode() & 0o077 != 0 {
         return Err("private file permissions must exclude group and other".into());
     }
+    Ok(())
+}
+
+/// Bounds a whole TLS exchange: each socket read or write may only use the
+/// time left before `end`, so trickling bytes cannot hold the server.
+struct Deadline {
+    sock: TcpStream,
+    end: Instant,
+}
+
+impl Deadline {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        match self.end.checked_duration_since(Instant::now()) {
+            Some(left) if !left.is_zero() => Ok(left),
+            _ => Err(std::io::ErrorKind::TimedOut.into()),
+        }
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.sock.set_read_timeout(Some(self.remaining()?))?;
+        self.sock.read(buf)
+    }
+}
+
+impl Write for Deadline {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sock.set_write_timeout(Some(self.remaining()?))?;
+        self.sock.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+/// Serves one connection. Errors here concern only this client and must never
+/// stop the listener.
+fn handle(
+    sock: TcpStream,
+    config: &Arc<ServerConfig>,
+    token: &[u8],
+    survey: fn() -> Result<Value>,
+) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut conn = ServerConnection::new(config.clone())?;
+    conn.set_buffer_limit(Some(16384));
+    let mut stream = StreamOwned::new(conn, Deadline { sock, end });
+    let mut data = Vec::new();
+    let mut buf = [0; 1024];
+    while data.len() < 8192 {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+        }
+        if data.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    if data.len() > 8192 {
+        return Ok(());
+    }
+    // Writing gets its own short budget, so a request that used the whole
+    // read deadline still gets an answer.
+    stream.sock.end = Instant::now() + Duration::from_secs(3);
+    let (code, body) = route(&data, token, survey);
+    let body = body.to_string();
+    write!(stream,"HTTP/1.1 {code} Response\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len())?;
+    stream.flush()?;
     Ok(())
 }
 
@@ -401,35 +475,24 @@ pub fn run() -> Result<()> {
             .with_single_cert(certs, PrivateKeyDer::from_pem_file(&a[4])?)?,
     );
     let listener = TcpListener::bind(bind)?;
-    for sock in listener.incoming() {
-        let sock = sock?;
-        if sock.peer_addr()?.ip() != peer {
+    loop {
+        // Per-connection failures (a reset before accept completes, a bad
+        // handshake, descriptor exhaustion) are logged and survived.
+        let (sock, from) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                eprintln!("aethon: accept failed: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if from.ip() != peer {
             continue;
         }
-        sock.set_read_timeout(Some(Duration::from_secs(3)))?;
-        sock.set_write_timeout(Some(Duration::from_secs(3)))?;
-        let mut stream = StreamOwned::new(ServerConnection::new(config.clone())?, sock);
-        let mut data = Vec::new();
-        let mut buf = [0; 1024];
-        let start = Instant::now();
-        while data.len() < 8192 && start.elapsed() < Duration::from_secs(5) {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => data.extend_from_slice(&buf[..n]),
-            }
-            if data.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
+        if let Err(e) = handle(sock, &config, token.as_bytes(), survey) {
+            eprintln!("aethon: connection from {from} failed: {e}");
         }
-        if data.len() > 8192 {
-            continue;
-        }
-        let (code, body) = route(&data, token.as_bytes(), survey);
-        let body = body.to_string();
-        let _=write!(stream,"HTTP/1.1 {code} Response\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
-        let _ = stream.flush();
     }
-    Ok(())
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
