@@ -1,6 +1,7 @@
 //! Read-only Merlin management agent. All firmware queries are local and fixed.
 mod kernel;
 mod planner;
+mod setup;
 mod topology;
 mod transaction;
 mod trial;
@@ -373,6 +374,9 @@ pub fn run() -> Result<()> {
         println!("{}", survey()?);
         return Ok(());
     }
+    if a.first().is_some_and(|command| command == "setup") {
+        return setup::run(&a[1..]);
+    }
     if let [command, directory] = a.as_slice() {
         if command == "keygen" {
             return keygen(Path::new(directory));
@@ -444,7 +448,7 @@ pub fn run() -> Result<()> {
         _ => {}
     }
     if a.len() != 6 || a[0] != "serve" {
-        return Err("usage: aethon self-test | keygen NEW_DIRECTORY | plan-ssid INVENTORY POLICY SLOT VLAN | simulate-ssid INVENTORY POLICY SLOT VLAN | uplink-proof CONTROLLER_IP | trial-ssid STATE_DIR POLICY SLOT VLAN SECONDS | trial-status STATE_DIR | recover-ssid STATE_DIR | serve BIND_IP:PORT CONTROLLER_IP CERT_PEM KEY_PEM TOKEN_SHA256_FILE".into());
+        return Err("usage: aethon self-test | setup [--verifier HEX] [--replace] [--start] [--boot] DIRECTORY CONTROLLER_IP AP_IP[:PORT] | keygen NEW_DIRECTORY | plan-ssid INVENTORY POLICY SLOT VLAN | simulate-ssid INVENTORY POLICY SLOT VLAN | uplink-proof CONTROLLER_IP | trial-ssid STATE_DIR POLICY SLOT VLAN SECONDS | trial-status STATE_DIR | recover-ssid STATE_DIR | serve BIND_IP:PORT CONTROLLER_IP CERT_PEM KEY_PEM TOKEN_SHA256_FILE".into());
     }
     let bind: SocketAddr = a[1].parse()?;
     let peer: IpAddr = a[2].parse()?;

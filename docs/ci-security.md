@@ -69,6 +69,7 @@ cargo test --locked --all-features
 cargo build --release --locked
 python3 -m unittest discover -s tests -p 'test_*.py'
 python3 tests/tls_integration.py build/release/aethon
+python3 tests/setup_integration.py build/release/aethon
 scripts/fuzz.sh 60
 # With the CI nightly and clang installed:
 RUSTUP_TOOLCHAIN=nightly-2026-09-28 AETHON_FUZZ_ASAN=1 scripts/fuzz.sh 300
