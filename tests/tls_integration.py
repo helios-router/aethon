@@ -4,9 +4,11 @@ import json
 import pathlib
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 binary = pathlib.Path(sys.argv[1]).resolve()
@@ -41,8 +43,8 @@ with tempfile.TemporaryDirectory() as directory:
         context = ssl.create_default_context(cafile=str(cert))
         token = (keys / "token").read_text().strip()
         auth = f"Authorization: Bearer {token}\r\n"
-        def request(method, path, headers=""):
-            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        def request(method, path, headers="", timeout=5):
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as raw:
                 with context.wrap_socket(raw, server_hostname="localhost") as stream:
                     stream.sendall(f"{method} {path} HTTP/1.1\r\n{headers}\r\n".encode())
                     with stream.makefile("rb") as response:
@@ -75,7 +77,32 @@ with tempfile.TemporaryDirectory() as directory:
                     raise AssertionError("unexpected peer admitted")
         except (ssl.SSLError, ConnectionResetError):
             pass
-        print("PASS: TLS trust, peer restriction, bearer authentication, framing and read-only API")
+        # A client that resets its connection immediately must not stop the listener.
+        for _ in range(20):
+            raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            raw.close()
+        time.sleep(0.2)
+        assert process.poll() is None, "listener exited after connection resets"
+        assert request("GET", "/v1/capabilities", auth)[0] == 200
+        # A client trickling a TLS record one byte at a time must be dropped at
+        # the overall deadline, so the next client is still served.
+        def trickle():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=15) as raw:
+                    raw.sendall(bytes([0x16, 0x03, 0x01, 0x3f, 0xff]))
+                    for _ in range(12):
+                        time.sleep(1)
+                        raw.sendall(b"\0")
+            except OSError:
+                pass
+        slow = threading.Thread(target=trickle, daemon=True)
+        slow.start()
+        time.sleep(0.5)
+        started = time.monotonic()
+        assert request("GET", "/v1/capabilities", auth, timeout=15)[0] == 200
+        assert time.monotonic() - started < 8, "slow client held the listener past its deadline"
+        print("PASS: TLS trust, peer restriction, bearer authentication, framing, read-only API and slow/reset clients")
     finally:
         process.terminate()
         process.wait(timeout=5)

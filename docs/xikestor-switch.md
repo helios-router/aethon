@@ -58,7 +58,7 @@ experiment. The AP-side parent link still requires independent proof.
 Owner configured and saved port 3 with PVID 30, untagged VLAN 30 and
 tagged VLANs 40 and 50. Saved configuration from the serial console
 showed `port hybrid tagged vlan 40,50`, with port 2 still carrying
-10,20,30,40,50,99 tagged. This prepares the eventual RippsJail -> IoT
+10,20,30,40,50,99 tagged. This prepares the eventual ExampleIoT -> IoT
 VLAN 40 migration without altering the native Family path. VLAN 50
 remains the temporary qualification network. Aethon did not modify
 the switch. AP uplink eth0 was independently proven by route/neighbor/FDB.

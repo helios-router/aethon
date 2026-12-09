@@ -124,12 +124,12 @@ This is AP-side evidence; corroborate with switch port 3's forwarding
 table/physical topology before the trial. No forwarding configuration
 was changed. Tagged guest forwarding remains unqualified on hardware.
 
-First owner-local RippsJail trial: phone could not remain connected and
+First owner-local ExampleIoT trial: phone could not remain connected and
 subsequently did not see the SSID. After the trial/recovery, owner reported
 wl0.1 back in br0, BSS up, NVRAM bss_enabled=1, runtime and NVRAM closed=1,
-hostapd ENABLED with RippsJail present and one associated station, no kernel
+hostapd ENABLED with ExampleIoT present and one associated station, no kernel
 VLANs, and only the lock file in the trial directory (no pending journal).
-RippsJail is a hidden SSID. The trial's initial command output and packet
+ExampleIoT is a hidden SSID. The trial's initial command output and packet
 captures were not supplied, so neither successful staging nor tagged
 forwarding is established by these observations.
 
@@ -138,8 +138,8 @@ forwarding is established by these observations.
 The phone completed WPA authentication on wl0.1 but no DHCP traffic was
 observed for the guest station on HeliOS; only an LLC control frame arrived
 on VLAN 30. The phone subsequently rejoined Family and received a lease.
-Owner found YazFi OSR v4.4.12 configured on wl0.1 (192.168.2.0/24, local
-192.168.2.20, DNS override 1.1.1.3). Even after wl01_ENABLED=false and
+Owner found YazFi OSR v4.4.12 configured on wl0.1 (a private /24, a local
+address and a filtered DNS override). Even after wl01_ENABLED=false and
 YazFi runnow, the stale local address, connected route, NAT/filter rules
 and generated DHCP block remained. The owner backed up the generated
 .dnsmasq file, removed only the wl0.1 block, deleted its old address and
@@ -160,7 +160,7 @@ bridge-nf-call-iptables sysctl was absent. Baseline connectivity after
 removal remains to be confirmed. Preflight must inspect all three
 ebtables tables, not just filter, and reject conflicting rules.
 
-Owner subsequently confirmed baseline RippsJail connectivity worked after
+Owner subsequently confirmed baseline ExampleIoT connectivity worked after
 removing the three stale BROUTING rules. This establishes the old broute
 configuration as a practical blocker; repeat the VLAN trial only with
 all guest test clients disconnected at staging and all conflicting
@@ -168,7 +168,7 @@ configuration absent.
 
 ## Physical VLAN 50 forwarding success (2026-12-06)
 
-RippsJail had an active unrelated Tuya client, so the owner created a
+ExampleIoT had an active unrelated IoT client, so the owner created a
 dedicated WPA2 test SSID on wl1.1 (5 GHz), enabled runtime AP isolation,
 confirmed empty associations, YazFi disabled, no matching iptables rules,
 empty BROUTING chain and no guest IPv4 address. The local policy authorized
@@ -197,7 +197,7 @@ removed, and the journal was cleared. Root cause of automatic recovery
 failure is unknown. Do not qualify unattended writes until the new
 diagnostic watchdog and automatic rollback pass on hardware.
 
-The intended eventual mapping is RippsJail -> IoT VLAN 40; VLAN 50 Strict
+The intended eventual mapping is ExampleIoT -> IoT VLAN 40; VLAN 50 Strict
 was only the qualification target because switch port 3 already allowed
 it tagged. The owner reports an IoT DNS profile override to Strict Quad9
 rather than the default HeliOS filtered profile. Site-specific access
@@ -238,7 +238,7 @@ Owner stopped further qualification when family returned home and requested
 a temporary manual production mapping. Owner brought down test BSS wl1.1
 (runtime only), checked wl0.1 had no IPv4 address, matching iptables rules
 or BROUTING rules and had isolation enabled, then created br40 and eth0.40,
-moved RippsJail wl0.1 into br40 and restarted just its BSS. Kernel readback
+moved ExampleIoT wl0.1 into br40 and restarted just its BSS. Kernel readback
 confirmed br40 contains eth0.40 and wl0.1, eth0.40 is VLAN 40 on eth0, and
 br0 retains eth0 and both main radio interfaces. This is deliberately
 manual, not an Aethon-owned persistent transaction. It has no automatic

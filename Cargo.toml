@@ -1,7 +1,10 @@
 [package]
 name = "aethon"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2021"
+description = "Read-only HTTPS management agent for HeliOS on access points and routers"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/helios-router/aethon"
 publish = false
 
 [dependencies]
