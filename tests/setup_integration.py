@@ -37,7 +37,8 @@ def get(port, token):
     """GET /v1/capabilities without CA trust, returning (status, served pin)."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    context.verify_mode = ssl.CERT_NONE  # trust is the pinned fingerprint, as in HeliOS
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         with context.wrap_socket(raw) as tls:
             pin = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
@@ -120,7 +121,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode == 0, result.stderr
         shown = re.search(r"AP bearer token:\s*([0-9a-f]{64})", result.stdout)[1]
         assert shown not in (manual / "token.sha256").read_text()
-        process = subprocess.Popen(["/bin/sh", manual / "serve.sh"], start_new_session=True)
+        subprocess.Popen(["/bin/sh", manual / "serve.sh"], start_new_session=True)
         started.append(manual)
         wait_for(port3)
         assert get(port3, shown) == (200, fingerprint_from(result.stdout))
@@ -130,4 +131,4 @@ with tempfile.TemporaryDirectory() as tmp:
             try:
                 stop(directory)
             except (OSError, ValueError):
-                pass
+                pass  # Never started, or already stopped by --replace.
