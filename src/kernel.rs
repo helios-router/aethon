@@ -21,6 +21,24 @@ pub fn tool(name: &str) -> Result<String> {
     Err(format!("required tool unavailable: {name}").into())
 }
 
+/// Asks the kernel to SIGKILL the calling process when its parent exits.
+/// SAFETY: async-signal-safe; called only between fork and exec.
+#[cfg(target_os = "linux")]
+unsafe fn parent_death_signal() -> libc::c_int {
+    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0)
+}
+
+#[cfg(target_os = "freebsd")]
+unsafe fn parent_death_signal() -> libc::c_int {
+    let mut signal: libc::c_int = libc::SIGKILL;
+    libc::procctl(
+        libc::P_PID,
+        0,
+        libc::PROC_PDEATHSIG_CTL,
+        (&mut signal as *mut libc::c_int).cast(),
+    )
+}
+
 // All callers use fixed queries or typed operations; no shell is involved.
 pub fn command(program: &str, args: &[&str]) -> Result<String> {
     let mut command = Command::new(program);
@@ -30,11 +48,11 @@ pub fn command(program: &str, args: &[&str]) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let parent = std::process::id();
-    // SAFETY: these Linux syscalls run in the child before exec. A staging
+    // SAFETY: these syscalls run in the child before exec. A staging
     // process killed mid-command must not leave a mutating subprocess behind.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
+            if parent_death_signal() < 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::getppid() as u32 != parent {

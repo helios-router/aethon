@@ -532,6 +532,12 @@ pub fn stage(
     let policy: Value = serde_json::from_str(&fs::read_to_string(policy_path)?)?;
     qualification_vlan(&policy, vlan)?;
     let observed = crate::survey()?;
+    // Live trials change bridges and VLANs: only on qualified hardware.
+    if observed["qualified"] != true {
+        return Err(
+            "hardware trials need a qualified device (Asuswrt-Merlin 388 in AP mode)".into(),
+        );
+    }
     let plan = planner::prepare(&observed, &policy, slot, vlan)?;
     let controller = policy["controllerIp"]
         .as_str()
