@@ -23,8 +23,8 @@ Actions. Dependabot branches run the pull-request checks once, rather than dupli
 credentials, and build/test jobs use read-only tokens. The privileged namespace
 test is confined to an ephemeral GitHub-hosted runner and refuses a nonempty
 network namespace. CI artifacts are test builds; CI does not deploy them.
-Pushing a `v*` tag runs the Release workflow, which reruns the full CI on the
-tagged commit, checks that the tag matches the Cargo version, verifies each
+Pushing a `v*` tag runs the full CI on the tagged commit; its release job then
+checks that the tag matches the Cargo version, verifies each
 binary's checksum and publishes GitHub build provenance, then creates a draft
 release with the binaries and `SHA256SUMS` for a maintainer to review and
 publish.
