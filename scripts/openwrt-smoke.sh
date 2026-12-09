@@ -16,6 +16,7 @@ case "$2" in
   firmver) echo 3.0.0.4 ;;
   buildno) echo 388.13 ;;
   productid) echo RT-AX88U ;;
+  3rd-party) echo merlin ;;
   extendno) echo 0 ;;
   wl0_ifname) echo eth1 ;;
   wl0_ssid) echo FixtureWiFi ;;
@@ -49,9 +50,17 @@ pair=$(mktemp -d)
 [ "$(wc -c <"$pair/keys/token")" -eq 65 ]
 [ "$(printf "%s" "$(cat "$pair/keys/token")" | sha256sum | cut -d " " -f 1)" = "$(cat "$pair/keys/token.sha256")" ]
 rm -r "$pair"
+native=$(/tmp/aethon self-test)
+echo "$native"
+for entry in '"platform":"openwrt"' '"qualified":false' '"model":"linux,dummy-virt"' '"complete":true'; do
+  echo "$native" | grep -Fq "$entry"
+done
+echo 'PASS: native OpenWrt survey, reported unqualified'
+# From here on the stubs stand in for a Merlin AP; hide the OpenWrt marker so detection picks Merlin.
+mv /etc/openwrt_release /tmp/openwrt_release
 inventory=$(/tmp/aethon self-test)
 echo "$inventory"
-for entry in '"mac":"02:00:00:00:00:01"' '"apIsolate":true' '"complete":true' '"firmwareBuild":"388.13"' '"ssid":"FixtureWiFi"' '"model":"RT-AX88U"' '"radios":["eth1","eth2"]' '"lanMembers":["eth1","eth2","eth3"]'; do
+for entry in '"platform":"asuswrt-merlin"' '"qualified":true' '"mode":"ap"' '"mac":"02:00:00:00:00:01"' '"apIsolate":true' '"complete":true' '"firmwareBuild":"388.13"' '"ssid":"FixtureWiFi"' '"model":"RT-AX88U"' '"radios":["eth1","eth2"]' '"lanMembers":["eth1","eth2","eth3"]'; do
   echo "$inventory" | grep -Fq "$entry"
 done
 plan=$(/tmp/aethon plan-ssid /mnt/ax88u-inventory.json /mnt/ax88u-policy.json wl0.1 50)
@@ -67,9 +76,12 @@ for entry in '"failureCases":7' '"timeoutRollback":true' '"expiredConfirmationRe
 done
 echo 'PASS: VLAN transaction simulation and rollback'
 echo 1 >/tmp/aethon-mode
-if /tmp/aethon self-test >/tmp/aethon-error 2>&1; then exit 1; fi
-grep -F 'AP mode required' /tmp/aethon-error
-echo 'PASS: AP inventory and router-mode refusal'
+router=$(/tmp/aethon self-test)
+echo "$router"
+for entry in '"platform":"asuswrt-merlin"' '"qualified":false' '"mode":"router"'; do
+  echo "$router" | grep -Fq "$entry"
+done
+echo 'PASS: Merlin AP inventory, router mode reported unqualified'
 GUEST
 if [[ ${1:-} == --ci ]]; then
   scripts/fetch-ci-assets.sh openwrt "$work/openwrt.bin"
