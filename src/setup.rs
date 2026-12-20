@@ -604,7 +604,9 @@ mod tests {
         let cert = CertificateDer::from_pem_slice(pem("CERTIFICATE", &cert).as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(pem("PRIVATE KEY", &key).as_bytes()).unwrap();
         // with_single_cert parses the certificate and checks it matches the key.
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(crate::ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
