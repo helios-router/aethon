@@ -8,7 +8,7 @@ mod topology;
 mod transaction;
 mod trial;
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     ServerConfig, ServerConnection, StreamOwned,
@@ -252,7 +252,7 @@ fn survey() -> Result<Value> {
 }
 
 fn verifier(token: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, token)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, token)
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -422,13 +422,10 @@ fn handle(
 
 /// The rustls crypto provider for the setup listener and its tests.
 ///
-/// rustls deprecates its ring provider because ring has no post-quantum key
-/// exchange. aethon stays on ring, so the static musl router builds need no
-/// C/CMake toolchain; this keeps the TLS behaviour `ServerConfig::builder()`
-/// gave before rustls 0.23.49 deprecated it.
-#[allow(deprecated)]
-pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// aws-lc-rs offers the hybrid post-quantum X25519MLKEM768 key exchange first,
+/// then P-384, X25519 and P-256 (rustls's default order), over TLS 1.2 and 1.3.
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 pub fn run() -> Result<()> {
@@ -537,7 +534,7 @@ pub fn run() -> Result<()> {
     let certs =
         CertificateDer::pem_file_iter(&a[3])?.collect::<std::result::Result<Vec<_>, _>>()?;
     let config = Arc::new(
-        ServerConfig::builder_with_provider(ring_provider())
+        ServerConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, PrivateKeyDer::from_pem_file(&a[4])?)?,

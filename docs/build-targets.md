@@ -1,8 +1,12 @@
 # Router build targets
 
 Aethon builds as a stripped, statically linked Linux executable using Rust,
-musl, ring, Zig as the cross C compiler and the Rust toolchain's bundled LLD
-linker. The build uses the committed Cargo.lock. A static executable removes
+musl, aws-lc-rs, Zig as the cross C compiler and the Rust toolchain's bundled
+LLD linker. The build uses the committed Cargo.lock. aws-lc-sys compiles AWS-LC
+from source through cc-rs (Zig) with its pregenerated universal bindings, so no
+CMake, NASM, Go or bindgen is needed. aws-lc-rs gives the setup listener
+hybrid post-quantum key exchange (X25519MLKEM768); it adds roughly 0.4-0.8 MB
+to each router binary compared with ring. A static executable removes
 the runtime libc dependency; it still needs compatible CPU instructions,
 kernel syscalls and firmware tools. The firmware backend separately checks
 AP mode and supported Merlin versions.
@@ -56,7 +60,7 @@ References:
 
 - https://doc.rust-lang.org/rustc/platform-support.html
 - https://doc.rust-lang.org/stable/rustc/platform-support/arm-linux.html
-- https://github.com/briansmith/ring/blob/main/BUILDING.md
+- https://aws.github.io/aws-lc-rs/requirements/linux.html
 
 ## Non-Linux and closed-network OS platforms
 
