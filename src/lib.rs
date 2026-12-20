@@ -420,6 +420,17 @@ fn handle(
     Ok(())
 }
 
+/// The rustls crypto provider for the setup listener and its tests.
+///
+/// rustls deprecates its ring provider because ring has no post-quantum key
+/// exchange. aethon stays on ring, so the static musl router builds need no
+/// C/CMake toolchain; this keeps the TLS behaviour `ServerConfig::builder()`
+/// gave before rustls 0.23.49 deprecated it.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub fn run() -> Result<()> {
     let a: Vec<_> = env::args().skip(1).collect();
     if a.as_slice() == ["self-test"] {
@@ -526,7 +537,8 @@ pub fn run() -> Result<()> {
     let certs =
         CertificateDer::pem_file_iter(&a[3])?.collect::<std::result::Result<Vec<_>, _>>()?;
     let config = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, PrivateKeyDer::from_pem_file(&a[4])?)?,
     );
