@@ -6,3 +6,8 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    groups:
+      # CodeQL requires init, analyze and upload-sarif to run the same
+      # version, so bump them together in one PR.
+      codeql-action:
+        patterns: ["github/codeql-action", "github/codeql-action/*"]
