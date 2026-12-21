@@ -5,7 +5,7 @@ use crate::{
     transaction::Operation,
     Result,
 };
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
