@@ -14,6 +14,10 @@ import sys
 import tempfile
 import time
 
+# These checks are asserts, many of which also run the agent: never skip them.
+if not __debug__:
+    raise SystemExit("run without python -O: these tests rely on assert")
+
 binary = pathlib.Path(sys.argv[1]).resolve()
 
 
