@@ -95,8 +95,9 @@ then reports model, revision, and interface lists.
 
 `grant` lets the paired controller stage and confirm one exact guest slot to
 VLAN mapping over HTTPS, or rename one Wi-Fi network; nothing over HTTP can
-change grants. Confirmed
-assignments are re-applied after reboots and wireless restarts. See
+change grants. Several guest slots may share one VLAN, such as both bands of
+one network. Confirmed assignments are re-applied after reboots and wireless
+restarts. See
 [guest SSID assignments](docs/management-api.md#guest-ssid-assignments-alpha)
 for the API, the lifecycle and what is still open.
 

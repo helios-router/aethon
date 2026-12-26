@@ -699,11 +699,23 @@ pub fn run() -> Result<()> {
         }
     }
     #[cfg(feature = "lab")]
-    if let [command, directory, seconds, vlan] = a.as_slice() {
+    if let [command, directory, seconds, vlan, slot] = a.as_slice() {
         if command == "lab-assign" {
+            let (seconds, vlan) = (seconds.parse()?, vlan.parse()?);
             println!(
                 "{}",
-                trial::lab_assign(Path::new(directory), seconds.parse()?, vlan.parse()?)?
+                trial::lab_assign(Path::new(directory), seconds, vlan, slot)?
+            );
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "lab")]
+    if let [command, directory, seconds, vlan] = a.as_slice() {
+        if command == "lab-assign" {
+            let (seconds, vlan) = (seconds.parse()?, vlan.parse()?);
+            println!(
+                "{}",
+                trial::lab_assign(Path::new(directory), seconds, vlan, "wl0.1")?
             );
             return Ok(());
         }

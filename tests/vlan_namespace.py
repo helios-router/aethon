@@ -209,6 +209,9 @@ def assignment_lab(binary, directory, original):
     def reconcile():
         return json.loads(aethon("reconcile", ap).stdout)["assignments"][0]
 
+    def reconcile_all():
+        return json.loads(aethon("reconcile", ap).stdout)["assignments"]
+
     def switches():
         lines = wl.read_text().splitlines() if wl.exists() else []
         wl.unlink(missing_ok=True)
@@ -282,14 +285,55 @@ def assignment_lab(binary, directory, original):
     switches()
     print("PASS: foreign owners are left alone and an ungranted guest is kept down", flush=True)
 
+    # A second guest (the other band's copy of the network) joins the same VLAN.
+    ip("link", "add", "dev", "wl1.1", "type", "veth", "peer", "name", "client1")
+    ip("link", "set", "dev", "wl1.1", "master", "br0")
+    ip("link", "set", "dev", "wl1.1", "up")
+    ip("link", "set", "dev", "client1", "up")
+    aethon("grant", ap, "wl1.1", VLAN)
+    joined = json.loads(aethon("lab-assign", ap, "30", VLAN, "wl1.1").stdout)
+    second = joined["marker"]
+    assert switches() == ["wl1.1 down", "wl1.1 up"]
+    assert links()["wl1.1"]["master"] == bridge and links()["wl0.1"]["master"] == bridge
+    assert not any(name.endswith(second[7:19]) for name in links()), "a join created links"
+    aethon("lab-confirm", ap, second)
+    saved = json.loads((ap / "assignments.json").read_text())["assignments"]
+    assert saved == [{"slot": "wl0.1", "vlan": VLAN, "uplink": "eth0", "marker": marker},
+                     {"slot": "wl1.1", "vlan": VLAN, "uplink": "eth0", "marker": second, "links": marker}]
+    check_traffic("client1", SWITCH_VLAN, "nativepeer", b"aethon-shared-out")
+    check_traffic(SWITCH_VLAN, "client1", "nativepeer", b"aethon-shared-in")
+    # Reboot with both: the links are rebuilt once and both guests return.
+    ip("link", "del", "dev", tagged)
+    ip("link", "del", "dev", bridge)
+    for slot in ("wl0.1", "wl1.1"):
+        ip("link", "set", "dev", slot, "master", "br0")
+    states = [entry["state"] for entry in reconcile_all()]
+    assert states == ["repaired", "repaired"], states
+    assert switches() == ["wl0.1 down", "wl0.1 up", "wl1.1 down", "wl1.1 up"]
+    assert links()["wl0.1"]["master"] == bridge and links()["wl1.1"]["master"] == bridge
+    forwarding(b"aethon-shared-reboot")
+    check_traffic("client1", SWITCH_VLAN, "nativepeer", b"aethon-shared-reboot")
+    print("PASS: a second guest joins the VLAN's links and both survive a reboot", flush=True)
+
     assert aethon("revoke", ap, "wl0.1", VLAN, check=False).returncode != 0
+    # The guest whose stage created the links leaves; they stay for the other.
     aethon("unassign", ap, "wl0.1")
-    assert set(links()) == original and links()["wl0.1"]["master"] == "br0"
-    assert json.loads((ap / "assignments.json").read_text())["assignments"] == []
+    assert links()["wl0.1"]["master"] == "br0" and links()["wl1.1"]["master"] == bridge
+    assert links()[tagged]["master"] == bridge
     check_traffic("client0", "nativepeer", SWITCH_VLAN, b"aethon-unassigned")
+    check_traffic("client1", SWITCH_VLAN, "nativepeer", b"aethon-shared-left")
+    assert [entry["state"] for entry in reconcile_all()] == ["active"]
+    switches()
+    aethon("unassign", ap, "wl1.1")
+    assert set(links()) == original | {"wl1.1", "client1"} and links()["wl1.1"]["master"] == "br0"
+    assert json.loads((ap / "assignments.json").read_text())["assignments"] == []
+    check_traffic("client1", "nativepeer", SWITCH_VLAN, b"aethon-unassigned")
     aethon("revoke", ap, "wl0.1", VLAN)
+    aethon("revoke", ap, "wl1.1", VLAN)
     assert not (ap / "grants.json").exists()
-    print("PASS: local unassign restores br0 and removes owned links", flush=True)
+    ip("link", "del", "dev", "wl1.1")
+    assert set(links()) == original
+    print("PASS: local unassign keeps shared links until the last guest leaves", flush=True)
 
 
 if __name__ == "__main__":

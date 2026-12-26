@@ -10,7 +10,7 @@ localhost, synthetic data, or a no-NIC VM. No job requires access to an actual A
 | Workflow | Coverage |
 | --- | --- |
 | CI / rust | Pinned Rust 1.98.1, formatting, Clippy (warnings are errors), locked default and all-feature tests, release build, Python guard tests, genuine TCP/TLS integration |
-| CI / namespace | Actual typed VLAN executor in a fresh network and mount namespace, VLANs 40 and 50 independently; bidirectional frames, DHCP, ARP, IPv6, broadcast isolation, watchdog and recovery; granted assignment stage, confirm, reconcile after simulated wireless restart and reboot, foreign-owner refusal and unassign |
+| CI / namespace | Actual typed VLAN executor in a fresh network and mount namespace, VLANs 40 and 50 independently; bidirectional frames, DHCP, ARP, IPv6, broadcast isolation, watchdog and recovery; granted assignment stage, confirm, reconcile after simulated wireless restart and reboot, foreign-owner refusal and unassign; a second guest joining the same VLAN, both surviving a reboot, and shared links kept until the last guest leaves |
 | CI / router | Static aarch64, armv7 soft-float, armv7 hard-float, x86_64 musl; ELF/ABI verification, checksum and QEMU user-mode smoke, production lab-command refusal; ARM64 also boots pinned OpenWrt 24.10.2 without a NIC |
 | CodeQL | Rust, Python and GitHub Actions, security-and-quality queries |
 | Security | RustSec advisory audit (including warnings), zizmor, actionlint, ShellCheck errors |
