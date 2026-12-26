@@ -135,16 +135,26 @@ fn validate_journal(journal: &Value) -> Result<()> {
 }
 
 pub(crate) fn plan_from(journal: &Value) -> Result<GuestPlan> {
-    planner::prepare(
-        &journal["observed"],
-        &journal["policy"],
-        journal["slot"].as_str().ok_or("missing journal slot")?,
-        journal["vlan"]
-            .as_u64()
-            .ok_or("missing journal VLAN")?
-            .try_into()?,
-    )?
-    .runtime_names(journal["marker"].as_str().ok_or("missing marker")?)
+    let slot = journal["slot"].as_str().ok_or("missing journal slot")?;
+    let vlan = journal["vlan"]
+        .as_u64()
+        .ok_or("missing journal VLAN")?
+        .try_into()?;
+    let (observed, policy) = (&journal["observed"], &journal["policy"]);
+    match journal.get("join") {
+        Some(owner) => {
+            let owner = owner.as_str().ok_or("invalid journal join")?;
+            planner::prepare_join(observed, policy, slot, vlan, owner)
+        }
+        None => planner::prepare(observed, policy, slot, vlan)?
+            .runtime_names(journal["marker"].as_str().ok_or("missing marker")?),
+    }
+}
+
+/// The alias of the links a plan uses: its own marker, or the marker of the
+/// assignment whose links it joins.
+fn owner<'a>(plan: &'a GuestPlan, marker: &'a str) -> &'a str {
+    plan.links.as_deref().unwrap_or(marker)
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
@@ -183,7 +193,7 @@ fn protected(plan: &GuestPlan, journal: &Value, topology: &Value) -> Result<()> 
 }
 
 fn owned(plan: &GuestPlan, marker: &str, topology: &Value, name: &str) -> Result<()> {
-    identity(plan, marker, topology, name, false)
+    identity(plan, owner(plan, marker), topology, name, false)
 }
 
 fn identity(
@@ -210,7 +220,10 @@ fn identity(
             if unmarked {
                 members.is_empty()
             } else {
-                members.iter().all(|m| m == &plan.slot || m == &plan.tagged)
+                // A shared bridge also carries the other guests assigned to it.
+                members.iter().all(|m| {
+                    m == &plan.slot || m == &plan.tagged || plan.peers.iter().any(|p| m == p)
+                })
             }
         }) {
             return Err("unexpected owned bridge members".into());
@@ -294,7 +307,9 @@ fn recover_locked(directory: &Path, journal: &Value) -> Result<()> {
     let plan = plan_from(journal)?;
     let marker = journal["marker"].as_str().ok_or("missing marker")?;
     let topology = kernel::topology()?;
-    if journal["bootId"] != boot_id()? {
+    if plan.links.is_some() {
+        leave_shared(&plan, journal, &topology)?;
+    } else if journal["bootId"] != boot_id()? {
         if link(&topology, &plan.bridge).is_some()
             || link(&topology, &plan.tagged).is_some()
             || master(&topology, &plan.slot) != Some("br0")
@@ -378,6 +393,58 @@ fn recover_locked(directory: &Path, journal: &Value) -> Result<()> {
     }
     fs::remove_file(directory.join("journal.json"))?;
     File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+/// Undoes a join: only the guest moves back to br0. The shared links belong to
+/// the assignments that remain and are never changed here.
+fn leave_shared(plan: &GuestPlan, journal: &Value, topology: &Value) -> Result<()> {
+    if journal["bootId"] != boot_id()? {
+        // After a reboot the firmware put the guest back in br0.
+        if master(topology, &plan.slot) != Some("br0")
+            || master(topology, &plan.uplink) != Some("br0")
+        {
+            return Err("topology not restored after reboot; manual review required".into());
+        }
+        return Ok(());
+    }
+    for name in ["br0", plan.uplink.as_str(), plan.slot.as_str()] {
+        if kernel::interface_index(name)?
+            != journal["ifindices"][name]
+                .as_u64()
+                .ok_or("missing interface identity")? as u32
+        {
+            return Err("existing interface identity changed; manual review required".into());
+        }
+    }
+    let marker = journal["marker"].as_str().ok_or("missing marker")?;
+    let run = |op: Operation| -> Result<()> {
+        kernel::execute(&op, marker)?;
+        readback(plan, marker, &op, &kernel::topology()?)
+    };
+    match master(topology, &plan.slot) {
+        Some("br0") => {}
+        Some(name) if name == plan.bridge => {
+            run(Operation::Detach {
+                bridge: plan.bridge.clone(),
+                interface: plan.slot.clone(),
+            })?;
+            run(Operation::Attach {
+                bridge: "br0".into(),
+                interface: plan.slot.clone(),
+            })?;
+        }
+        None => run(Operation::Attach {
+            bridge: "br0".into(),
+            interface: plan.slot.clone(),
+        })?,
+        _ => return Err("guest moved by another owner; manual review required".into()),
+    }
+    let current = kernel::topology()?;
+    if master(&current, &plan.slot) != Some("br0") || master(&current, &plan.uplink) != Some("br0")
+    {
+        return Err("rollback readback failed".into());
+    }
     Ok(())
 }
 
@@ -596,6 +663,7 @@ pub fn stage(
         vlan,
         seconds,
         Kind::Trial,
+        None,
     )
 }
 
@@ -612,6 +680,8 @@ pub(crate) enum Kind {
 }
 
 /// Stages `slot` onto `vlan` until confirmed or rolled back by the watchdog.
+/// `join` names the assignment whose links already carry `vlan`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_prepared(
     directory: &Path,
     policy: Value,
@@ -620,7 +690,11 @@ pub(crate) fn stage_prepared(
     vlan: u16,
     seconds: u64,
     kind: Kind,
+    join: Option<&str>,
 ) -> Result<Value> {
+    if join.is_some() && kind == Kind::Trial {
+        return Err("hardware trials never join existing links".into());
+    }
     let assignment = kind != Kind::Trial;
     if !(30..=300).contains(&seconds) {
         return Err("trial must last 30–300 seconds".into());
@@ -636,7 +710,7 @@ pub(crate) fn stage_prepared(
     }
     // Grants may have been revoked since the caller checked them.
     if assignment {
-        crate::assign::still_granted(&directory, &policy, slot, vlan)?;
+        crate::assign::still_granted(&directory, &policy, slot, vlan, join)?;
     }
     if kind == Kind::Assignment || policy["qualificationApproved"] == true {
         kernel::guest_conflicts(slot)?;
@@ -650,15 +724,25 @@ pub(crate) fn stage_prepared(
         "api":observed["api"],"model":observed["model"],"firmwareBuild":observed["firmwareBuild"],
         "radios":observed["radios"],"ssidSlots":slots,"topology":kernel::topology()?
     });
-    let plan = planner::prepare(&fresh, &policy, slot, vlan)?;
     let marker = format!("aethon-{}", token()?);
-    let plan = plan.runtime_names(&marker)?;
-    if [&plan.bridge, &plan.tagged]
-        .iter()
-        .any(|name| link(&fresh["topology"], name).is_some())
-    {
-        return Err("random transaction name already exists".into());
-    }
+    let plan = match join {
+        Some(owner) => {
+            let mut plan = planner::prepare_join(&fresh, &policy, slot, vlan, owner)?;
+            let dir = directory.parent().ok_or("invalid state directory")?;
+            plan.peers = crate::assign::link_peers(dir, owner, slot)?;
+            plan
+        }
+        None => {
+            let plan = planner::prepare(&fresh, &policy, slot, vlan)?.runtime_names(&marker)?;
+            if [&plan.bridge, &plan.tagged]
+                .iter()
+                .any(|name| link(&fresh["topology"], name).is_some())
+            {
+                return Err("random transaction name already exists".into());
+            }
+            plan
+        }
+    };
     let deadline = uptime()?.checked_add(seconds).ok_or("invalid deadline")?;
     let mut indices = serde_json::Map::new();
     for name in ["br0", plan.uplink.as_str(), plan.slot.as_str()] {
@@ -666,6 +750,9 @@ pub(crate) fn stage_prepared(
     }
     let mut journal = json!({"version":1,"kind":if assignment { "assignment" } else { "trial" },"marker":marker,"bootId":boot_id()?,"deadline":deadline,
         "phase":"staging","observed":fresh,"policy":policy,"slot":slot,"vlan":vlan,"ifindices":indices});
+    if let Some(owner) = join {
+        journal["join"] = json!(owner);
+    }
     save(&directory, &journal)?;
     let ready = directory.join(format!("{marker}.ready"));
     let mut command = Command::new(std::env::current_exe()?);
@@ -776,23 +863,42 @@ pub(crate) fn stage_prepared(
 // disposable veth layout. Never included in normal release builds.
 #[cfg(feature = "lab")]
 pub fn lab_stage(directory: &Path, seconds: u64, vlan: u16) -> Result<Value> {
-    lab_prepared(directory, seconds, vlan, Kind::Trial)
+    lab_prepared(directory, seconds, vlan, Kind::Trial, "wl0.1", None)
 }
 
-/// A granted assignment staged on the lab topology, into `<directory>/state`.
+/// A granted assignment of `slot` staged on the lab topology, into
+/// `<directory>/state`; it joins the VLAN's links if an assignment owns them.
 #[cfg(feature = "lab")]
-pub fn lab_assign(directory: &Path, seconds: u64, vlan: u16) -> Result<Value> {
+pub fn lab_assign(directory: &Path, seconds: u64, vlan: u16, slot: &str) -> Result<Value> {
     let state = directory.join("state");
     if !state.exists() {
         fs::DirBuilder::new().mode(0o700).create(&state)?;
     }
-    lab_prepared(&state, seconds, vlan, Kind::LabAssignment)
+    let join = crate::assign::vlan_links(directory, vlan)?;
+    lab_prepared(
+        &state,
+        seconds,
+        vlan,
+        Kind::LabAssignment,
+        slot,
+        join.as_deref(),
+    )
 }
 
 #[cfg(feature = "lab")]
-fn lab_prepared(directory: &Path, seconds: u64, vlan: u16, kind: Kind) -> Result<Value> {
+fn lab_prepared(
+    directory: &Path,
+    seconds: u64,
+    vlan: u16,
+    kind: Kind,
+    slot: &str,
+    join: Option<&str>,
+) -> Result<Value> {
     if !matches!(vlan, 40 | 50) {
         return Err("unsupported lab VLAN".into());
+    }
+    if !matches!(slot, "wl0.1" | "wl1.1") || (kind == Kind::Trial && slot != "wl0.1") {
+        return Err("unsupported lab slot".into());
     }
     let switch_vlan = format!("switch0.{vlan}");
     let topology = kernel::topology()?;
@@ -802,6 +908,18 @@ fn lab_prepared(directory: &Path, seconds: u64, vlan: u16, kind: Kind) -> Result
         .iter()
         .filter_map(|v| v["name"].as_str())
         .collect();
+    // Assignments may add a second guest pair and their own owned links.
+    let added = |name: &str| {
+        kind != Kind::Trial
+            && (matches!(name, "wl1.1" | "client1")
+                || (name.starts_with("aeb") || name.starts_with("aev"))
+                    && name.len() == 15
+                    && name[3..].bytes().all(|c| c.is_ascii_hexdigit()))
+    };
+    if !names.contains(&slot) {
+        return Err("lab slot is missing".into());
+    }
+    names.retain(|name| !added(name));
     names.sort_unstable();
     if names
         != [
@@ -819,7 +937,7 @@ fn lab_prepared(directory: &Path, seconds: u64, vlan: u16, kind: Kind) -> Result
         return Err("lab requires exact isolated veth topology".into());
     }
     // Require the veth driver's sysfs layout and never accept actual hardware.
-    for name in ["eth0", "wl0.1", "native0"] {
+    for name in ["eth0", slot, "native0"] {
         let base = Path::new("/sys/class/net").join(name);
         if base.join("device").exists()
             || fs::read_to_string(base.join("iflink"))?.trim()
@@ -832,8 +950,15 @@ fn lab_prepared(directory: &Path, seconds: u64, vlan: u16, kind: Kind) -> Result
         serde_json::from_str(include_str!("../tests/fixtures/ax88u-inventory.json"))?;
     let mut policy: Value =
         serde_json::from_str(include_str!("../tests/fixtures/ax88u-policy.json"))?;
-    policy["guestAssignments"][0]["vlan"] = json!(vlan);
-    stage_prepared(directory, policy, observed, "wl0.1", vlan, seconds, kind)
+    let mut observed = observed;
+    if slot != "wl0.1" {
+        observed["ssidSlots"]
+            .as_array_mut()
+            .ok_or("missing lab SSID slots")?
+            .push(json!({"slot":slot,"interface":slot,"enabled":true}));
+    }
+    policy["guestAssignments"] = json!([{"slot":slot,"vlan":vlan}]);
+    stage_prepared(directory, policy, observed, slot, vlan, seconds, kind, join)
 }
 
 #[cfg(test)]

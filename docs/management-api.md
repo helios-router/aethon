@@ -466,6 +466,7 @@ the qualified original RT-AX88U on Merlin 388.13 in AP mode.
 
 ```sh
 aethon grant /jffs/aethon --uplink eth0 --management-vlan 30 wl0.1 40
+aethon grant /jffs/aethon wl1.1 40     # the 5 GHz copy may share VLAN 40
 aethon assignments /jffs/aethon        # grants, assignments, pending change
 aethon revoke /jffs/aethon wl0.1 40    # also rolls back a pending change
 aethon unassign /jffs/aethon wl0.1     # back to br0; local only
@@ -484,9 +485,9 @@ refuses to run while a change is pending.
 
 | Method and path | Body | Result |
 | --- | --- | --- |
-| GET /v1/capabilities | | `writeSupported`, `assignmentMethods` (`["ssid"]` with grants), `grants`, `managementVlan` |
+| GET /v1/capabilities | | `writeSupported`, `assignmentMethods` (`["ssid"]` with grants), `sharedVlans`, `grants`, `managementVlan` |
 | GET /v1/assignments | | Grants, confirmed assignments with live state (`active`, `drift`, `error`) and any pending transaction |
-| POST /v1/assignments/plan | `{"slot":"wl0.1","vlan":40}` | Preview of the operations and rollback, associated clients, `apIsolate`, add-on conflicts |
+| POST /v1/assignments/plan | `{"slot":"wl0.1","vlan":40}` | Preview of the operations and rollback, `joinsExistingVlan`, associated clients, `apIsolate`, add-on conflicts |
 | POST /v1/assignments/stage | `{"slot":"wl0.1","vlan":40,"seconds":120}` | `transaction` ID and `confirmWithinSeconds` (30–300) |
 | GET /v1/transactions/{id} | | Phase, seconds left and watchdog state; `confirmed` afterwards |
 | POST /v1/transactions/{id}/confirm | empty or `{}` | Makes the assignment permanent |
@@ -548,10 +549,22 @@ to replay. Stage can take several seconds, so use a client timeout of at least
    Re-applying only happens while `serve` runs: in the seconds after boot
    before it starts, or while its supervisor restarts it, an assigned guest
    can sit on br0.
-4. Only one slot per VLAN and one transaction at a time, with a 60-second
-   cooldown after each. To move an assigned guest to another VLAN, or back to
-   br0, run `aethon unassign` on the AP first. Over HTTP, that would let a
-   controller put a guest onto the management LAN.
+4. Several guests may share one VLAN, for example the 2.4 GHz and 5 GHz
+   copies of one network (`sharedVlans` in the capabilities). The first
+   assignment to a VLAN creates its links; a later one only moves its guest
+   from br0 into that bridge (`joinsExistingVlan` in the plan), and its
+   rollback only moves that guest back. All guests on a VLAN share the links
+   named after the transaction that created them; a joined record notes them
+   as `links` in `assignments.json`. `aethon unassign` keeps the links while
+   another guest still uses them and removes them with the last one, and
+   waits while any change is pending. Versions before 0.1.0-alpha.5 cannot
+   read a file with shared guests: unassign them before downgrading. From
+   0.1.0-alpha.5 on, an `assignments.json` that cannot be read keeps every
+   guest found in br0 off the air.
+5. One slot belongs to at most one VLAN, and there is one transaction at a
+   time, with a 60-second cooldown after each. To move an assigned guest to
+   another VLAN, or back to br0, run `aethon unassign` on the AP first. Over
+   HTTP, that would let a controller put a guest onto the management LAN.
 
 Every write request is logged (`aethon: write "POST ..." -> code`) through the
 setup's syslog pipe, without credentials.
@@ -566,7 +579,8 @@ setup's syslog pipe, without credentials.
 - Moving an assigned guest directly between two granted VLANs.
 - Running `aethon reconcile` from the firmware's boot and wireless-restart
   hooks as well, to close the window before `serve` starts.
-- Hardware qualification of SSID renaming.
+- Hardware qualification of SSID renaming, and of two guests sharing one VLAN
+  on the RT-AX88U. The namespace lab covers sharing on Linux bridges.
 
 See [HeliOS handoff](helios-handoff.md) for the controller-side implementation
 contract. Keep the design and implementation status in this docs directory.

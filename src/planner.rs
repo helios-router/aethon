@@ -1,4 +1,5 @@
-//! Pure preview for moving one existing guest BSS onto an approved tagged VLAN.
+//! Pure preview for moving one existing guest BSS onto an approved tagged VLAN,
+//! either onto new owned links or onto the links an earlier assignment owns.
 use crate::transaction::Operation;
 use crate::Result;
 use serde_json::{json, Value};
@@ -16,18 +17,33 @@ pub struct GuestPlan {
     pub bridge: String,
     pub tagged: String,
     pub operations: Vec<Operation>,
+    /// When joining links an earlier assignment owns: that transaction's
+    /// marker, which is their alias. Their bridge may then also hold other
+    /// assigned guests, and this plan never creates or removes them.
+    pub links: Option<String>,
+    /// The other guests that may share the bridge: those assigned to the same
+    /// links, and a pending join onto them.
+    pub peers: Vec<String>,
+}
+
+/// The owned links of a VLAN, named after the marker of the transaction that
+/// created them.
+pub(crate) fn link_names(marker: &str) -> Result<(String, String)> {
+    let id = marker.strip_prefix("aethon-").ok_or("invalid marker")?;
+    if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid marker".into());
+    }
+    Ok((format!("aeb{}", &id[..12]), format!("aev{}", &id[..12])))
 }
 
 impl GuestPlan {
     // A transaction-specific name is assigned atomically by the kernel.
     // The preview's descriptive names are not used for actual writes.
     pub(crate) fn runtime_names(mut self, marker: &str) -> Result<Self> {
-        let id = marker.strip_prefix("aethon-").ok_or("invalid marker")?;
-        if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("invalid marker".into());
+        if self.links.is_some() {
+            return Err("a joining plan keeps the existing link names".into());
         }
-        self.bridge = format!("aeb{}", &id[..12]);
-        self.tagged = format!("aev{}", &id[..12]);
+        (self.bridge, self.tagged) = link_names(marker)?;
         self.operations = operations(
             &self.slot,
             &self.uplink,
@@ -40,18 +56,24 @@ impl GuestPlan {
 }
 
 pub fn guest_vlan(observed: &Value, policy: &Value, slot: &str, vlan: u16) -> Result<Value> {
-    let plan = prepare(observed, policy, slot, vlan)?;
-    Ok(json!({
+    Ok(describe(&prepare(observed, policy, slot, vlan)?))
+}
+
+/// The preview a controller sees for a plan.
+pub fn describe(plan: &GuestPlan) -> Value {
+    json!({
         "api":1,"previewOnly":true,"slot":plan.slot,"vlan":plan.vlan,"uplink":plan.uplink,
         "operations":plan.operations.iter().map(Operation::json).collect::<Vec<_>>(),
         "rollback":plan.operations.iter().rev().map(|operation| operation.inverse().json()).collect::<Vec<_>>(),
+        "joinsExistingVlan":plan.links.is_some(),
         "requiresHardwareVerification":["switch trunk permits VLAN","guest add-on ownership",
             "management path remains reachable","bidirectional forwarding and isolation",
             "IPv4 and IPv6 renewal","hardware acceleration and firmware restart"]
-    }))
+    })
 }
 
-pub fn prepare(observed: &Value, policy: &Value, slot: &str, vlan: u16) -> Result<GuestPlan> {
+/// Checks shared by both kinds of plan; returns the uplink.
+fn common<'a>(observed: &Value, policy: &'a Value, slot: &str, vlan: u16) -> Result<&'a str> {
     if observed["api"] != 1
         || observed["model"] != "RT-AX88U"
         || observed["firmwareBuild"] != "388.13"
@@ -103,7 +125,6 @@ pub fn prepare(observed: &Value, policy: &Value, slot: &str, vlan: u16) -> Resul
     let topology = &observed["topology"];
     let links = array(topology, "links")?;
     let bridges = array(topology, "bridges")?;
-    let vlans = array(topology, "vlans")?;
     // Keep the existing br0 and native management uplink in place.
     if !links
         .iter()
@@ -121,6 +142,14 @@ pub fn prepare(observed: &Value, policy: &Value, slot: &str, vlan: u16) -> Resul
     {
         return Err("guest or uplink topology is not confirmed".into());
     }
+    Ok(uplink)
+}
+
+pub fn prepare(observed: &Value, policy: &Value, slot: &str, vlan: u16) -> Result<GuestPlan> {
+    let uplink = common(observed, policy, slot, vlan)?;
+    let topology = &observed["topology"];
+    let links = array(topology, "links")?;
+    let vlans = array(topology, "vlans")?;
     let bridge = format!("aethon{vlan}");
     let tagged = format!("{uplink}.{vlan}");
     if links
@@ -140,6 +169,59 @@ pub fn prepare(observed: &Value, policy: &Value, slot: &str, vlan: u16) -> Resul
         bridge,
         tagged,
         operations,
+        links: None,
+        peers: Vec::new(),
+    })
+}
+
+/// Moves `slot` onto the bridge that already carries `vlan`, created by the
+/// assignment whose transaction marker is `owner`. Nothing is created.
+pub fn prepare_join(
+    observed: &Value,
+    policy: &Value,
+    slot: &str,
+    vlan: u16,
+    owner: &str,
+) -> Result<GuestPlan> {
+    let uplink = common(observed, policy, slot, vlan)?;
+    let (bridge, tagged) = link_names(owner)?;
+    let topology = &observed["topology"];
+    let on_uplink: Vec<_> = array(topology, "vlans")?
+        .iter()
+        .filter(|entry| entry["vlan"] == vlan && entry["parent"] == uplink)
+        .collect();
+    let tagged_master = array(topology, "links")?
+        .iter()
+        .find(|link| link["name"] == tagged.as_str())
+        .map(|link| &link["master"]);
+    if on_uplink.len() != 1
+        || on_uplink[0]["name"] != tagged.as_str()
+        || tagged_master.is_none_or(|master| master != bridge.as_str())
+        || !array(topology, "bridges")?
+            .iter()
+            .any(|entry| entry["name"] == bridge.as_str())
+    {
+        return Err("the VLAN's existing Aethon links are not in place".into());
+    }
+    let operations = vec![
+        Operation::Detach {
+            bridge: "br0".into(),
+            interface: slot.into(),
+        },
+        Operation::Attach {
+            bridge: bridge.clone(),
+            interface: slot.into(),
+        },
+    ];
+    Ok(GuestPlan {
+        slot: slot.into(),
+        uplink: uplink.into(),
+        vlan,
+        bridge,
+        tagged,
+        operations,
+        links: Some(owner.into()),
+        peers: Vec::new(),
     })
 }
 
@@ -201,5 +283,46 @@ mod tests {
         policy["uplink"] = json!("eth0");
         observed["topology"]["vlans"] = json!([{"name":"eth0.50","parent":"eth0","vlan":50}]);
         assert!(guest_vlan(&observed, &policy, "wl0.1", 50).is_err());
+    }
+
+    #[test]
+    fn joining_moves_only_the_guest() {
+        let (mut observed, policy) = fixture();
+        let owner = "aethon-0123456789abcdef0123456789abcdef";
+        // Nothing carries VLAN 50 yet: there is nothing to join.
+        assert!(prepare_join(&observed, &policy, "wl0.1", 50, owner).is_err());
+        let topology = &mut observed["topology"];
+        topology["links"].as_array_mut().unwrap().extend([
+            json!({"name":"aeb0123456789ab","master":null,"carrier":true}),
+            json!({"name":"aev0123456789ab","master":"aeb0123456789ab","carrier":true}),
+        ]);
+        topology["bridges"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"aeb0123456789ab","members":["aev0123456789ab"]}));
+        topology["vlans"] = json!([{"name":"aev0123456789ab","parent":"eth0","vlan":50}]);
+        let plan = prepare_join(&observed, &policy, "wl0.1", 50, owner).unwrap();
+        assert_eq!(
+            plan.operations
+                .iter()
+                .map(Operation::json)
+                .collect::<Vec<_>>(),
+            [
+                json!({"kind":"detach","bridge":"br0","interface":"wl0.1"}),
+                json!({"kind":"attach","bridge":"aeb0123456789ab","interface":"wl0.1"}),
+            ]
+        );
+        assert_eq!(describe(&plan)["joinsExistingVlan"], true);
+        assert!(plan.runtime_names(owner).is_err());
+        // A plan onto new links refuses the VLAN; a second tagged link on it,
+        // or links of another transaction, refuse the join.
+        assert!(prepare(&observed, &policy, "wl0.1", 50).is_err());
+        let other = "aethon-fedcba9876543210fedcba9876543210";
+        assert!(prepare_join(&observed, &policy, "wl0.1", 50, other).is_err());
+        observed["topology"]["vlans"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"eth0.50","parent":"eth0","vlan":50}));
+        assert!(prepare_join(&observed, &policy, "wl0.1", 50, owner).is_err());
     }
 }
