@@ -1,4 +1,6 @@
-//! Local-only, time-limited hardware qualification. No HTTP write entry point.
+//! Journaled, time-limited guest VLAN staging with an independent rollback
+//! watchdog. Used by local hardware qualification trials and, through
+//! `assign`, by owner-granted assignments a controller confirms.
 use crate::{
     kernel,
     planner::{self, GuestPlan},
@@ -23,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-fn private(path: &Path, directory: bool) -> Result<()> {
+pub(crate) fn private(path: &Path, directory: bool) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     // SAFETY: geteuid has no arguments or memory side effects.
     if meta.uid() != unsafe { libc::geteuid() }
@@ -41,7 +43,7 @@ fn private(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn lock(directory: &Path) -> Result<File> {
+pub(crate) fn lock(directory: &Path) -> Result<File> {
     private(directory, true)?;
     let file = OpenOptions::new()
         .read(true)
@@ -66,13 +68,13 @@ fn token() -> Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn boot_id() -> Result<String> {
+pub(crate) fn boot_id() -> Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()
         .to_owned())
 }
 
-fn uptime() -> Result<u64> {
+pub(crate) fn uptime() -> Result<u64> {
     let raw = fs::read_to_string("/proc/uptime")?;
     Ok(raw
         .split_whitespace()
@@ -88,7 +90,7 @@ fn save(directory: &Path, journal: &Value) -> Result<()> {
     save_named(directory, "journal.json", journal)
 }
 
-fn save_named(directory: &Path, name: &str, journal: &Value) -> Result<()> {
+pub(crate) fn save_named(directory: &Path, name: &str, journal: &Value) -> Result<()> {
     let temp = directory.join(format!(".journal-{}", token()?));
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new()
@@ -108,7 +110,7 @@ fn save_named(directory: &Path, name: &str, journal: &Value) -> Result<()> {
     result
 }
 
-fn load(directory: &Path) -> Result<Option<Value>> {
+pub(crate) fn load(directory: &Path) -> Result<Option<Value>> {
     let path = directory.join("journal.json");
     if !path.exists() {
         return Ok(None);
@@ -132,7 +134,7 @@ fn validate_journal(journal: &Value) -> Result<()> {
     Ok(())
 }
 
-fn plan_from(journal: &Value) -> Result<GuestPlan> {
+pub(crate) fn plan_from(journal: &Value) -> Result<GuestPlan> {
     planner::prepare(
         &journal["observed"],
         &journal["policy"],
@@ -151,14 +153,14 @@ pub(crate) fn fuzz_journal(journal: &Value) -> Result<GuestPlan> {
     plan_from(journal)
 }
 
-fn link<'a>(topology: &'a Value, name: &str) -> Option<&'a Value> {
+pub(crate) fn link<'a>(topology: &'a Value, name: &str) -> Option<&'a Value> {
     topology["links"]
         .as_array()?
         .iter()
         .find(|link| link["name"] == name)
 }
 
-fn master<'a>(topology: &'a Value, name: &str) -> Option<&'a str> {
+pub(crate) fn master<'a>(topology: &'a Value, name: &str) -> Option<&'a str> {
     link(topology, name)?.get("master")?.as_str()
 }
 
@@ -235,7 +237,12 @@ fn identity(
     Ok(())
 }
 
-fn readback(plan: &GuestPlan, marker: &str, operation: &Operation, topology: &Value) -> Result<()> {
+pub(crate) fn readback(
+    plan: &GuestPlan,
+    marker: &str,
+    operation: &Operation,
+    topology: &Value,
+) -> Result<()> {
     match operation {
         Operation::CreateBridge(name)
         | Operation::CreateTagged {
@@ -255,7 +262,7 @@ fn readback(plan: &GuestPlan, marker: &str, operation: &Operation, topology: &Va
     Ok(())
 }
 
-fn final_readback(plan: &GuestPlan, journal: &Value) -> Result<()> {
+pub(crate) fn final_readback(plan: &GuestPlan, journal: &Value) -> Result<()> {
     let topology = kernel::topology()?;
     let marker = journal["marker"].as_str().ok_or("missing marker")?;
     protected(plan, journal, &topology)?;
@@ -377,7 +384,28 @@ fn recover_locked(directory: &Path, journal: &Value) -> Result<()> {
 pub fn recover(directory: &Path) -> Result<()> {
     let _lock = lock(directory)?;
     if let Some(journal) = load(directory)? {
-        recover_locked(directory, &journal)?;
+        rollback_locked(directory, &journal)?;
+    }
+    Ok(())
+}
+
+/// Undoes a staged transaction. An assignment's guest stays off the air while
+/// it moves back, so its stations renew on the original network. A journal
+/// left behind by a confirm that crashed before removing it is just cleared.
+pub(crate) fn rollback_locked(directory: &Path, journal: &Value) -> Result<()> {
+    let assignment = journal["kind"] == "assignment";
+    if assignment && crate::assign::confirmed(directory, journal)? {
+        fs::remove_file(directory.join("journal.json"))?;
+        File::open(directory)?.sync_all()?;
+        return Ok(());
+    }
+    let slot = journal["slot"].as_str().ok_or("missing journal slot")?;
+    if assignment {
+        let _ = kernel::bss(slot, false);
+    }
+    recover_locked(directory, journal)?;
+    if assignment && kernel::bss_enabled(slot) {
+        kernel::bss(slot, true)?;
     }
     Ok(())
 }
@@ -472,7 +500,7 @@ pub fn watchdog(directory: &Path, marker: &str) -> Result<()> {
                 if last_error.is_none() {
                     let _ = worker_state(directory, marker, "recovering", None);
                 }
-                recover_locked(directory, &current)?;
+                rollback_locked(directory, &current)?;
                 let _ = worker_state(directory, marker, "recovered", None);
                 return Ok(true);
             }
@@ -560,17 +588,40 @@ pub fn stage(
         );
     }
     kernel::guest_conflicts(slot)?;
-    stage_prepared(directory, policy, observed, slot, vlan, seconds)
+    stage_prepared(
+        directory,
+        policy,
+        observed,
+        slot,
+        vlan,
+        seconds,
+        Kind::Trial,
+    )
 }
 
-fn stage_prepared(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Local qualification: always rolled back.
+    Trial,
+    /// Owner-granted and controller-confirmed. Checks for conflicting add-ons
+    /// under the lock and keeps the guest BSS down while it moves.
+    Assignment,
+    /// An assignment in the namespace lab, which has no firmware add-ons.
+    #[cfg(feature = "lab")]
+    LabAssignment,
+}
+
+/// Stages `slot` onto `vlan` until confirmed or rolled back by the watchdog.
+pub(crate) fn stage_prepared(
     directory: &Path,
     policy: Value,
     observed: Value,
     slot: &str,
     vlan: u16,
     seconds: u64,
+    kind: Kind,
 ) -> Result<Value> {
+    let assignment = kind != Kind::Trial;
     if !(30..=300).contains(&seconds) {
         return Err("trial must last 30–300 seconds".into());
     }
@@ -583,7 +634,11 @@ fn stage_prepared(
     if load(&directory)?.is_some() {
         return Err("pending transaction; recover first".into());
     }
-    if policy["qualificationApproved"] == true {
+    // Grants may have been revoked since the caller checked them.
+    if assignment {
+        crate::assign::still_granted(&directory, &policy, slot, vlan)?;
+    }
+    if kind == Kind::Assignment || policy["qualificationApproved"] == true {
         kernel::guest_conflicts(slot)?;
     }
     // Revalidate topology after taking the lock.
@@ -609,7 +664,7 @@ fn stage_prepared(
     for name in ["br0", plan.uplink.as_str(), plan.slot.as_str()] {
         indices.insert(name.into(), json!(kernel::interface_index(name)?));
     }
-    let mut journal = json!({"version":1,"marker":marker,"bootId":boot_id()?,"deadline":deadline,
+    let mut journal = json!({"version":1,"kind":if assignment { "assignment" } else { "trial" },"marker":marker,"bootId":boot_id()?,"deadline":deadline,
         "phase":"staging","observed":fresh,"policy":policy,"slot":slot,"vlan":vlan,"ifindices":indices});
     save(&directory, &journal)?;
     let ready = directory.join(format!("{marker}.ready"));
@@ -631,8 +686,12 @@ fn stage_prepared(
             }
         });
     }
+    let mut child = command.spawn();
     let result = (|| -> Result<()> {
-        let mut child = command.spawn()?;
+        let child = match &mut child {
+            Ok(child) => child,
+            Err(e) => return Err(format!("watchdog could not start: {e}").into()),
+        };
         for _ in 0..50 {
             if ready.is_file() {
                 break;
@@ -644,6 +703,9 @@ fn stage_prepared(
         }
         if !ready.is_file() {
             return Err("watchdog did not arm".into());
+        }
+        if assignment {
+            kernel::bss(slot, false)?;
         }
         for operation in &plan.operations {
             if uptime()? >= deadline || child.try_wait()?.is_some() {
@@ -685,14 +747,23 @@ fn stage_prepared(
         if child.try_wait()?.is_some() {
             return Err("watchdog exited during stage".into());
         }
+        if assignment && kernel::bss_enabled(slot) {
+            kernel::bss(slot, true)?;
+        }
         journal["phase"] = json!("pending");
         save(&directory, &journal)?;
         Ok(())
     })();
+    // A long-lived caller (`serve`) reaps the watchdog when it exits.
+    if let Ok(mut child) = child {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
     if let Err(error) = result {
         journal["phase"] = json!("rollback");
         save(&directory, &journal)?;
-        recover_locked(&directory, &journal)?;
+        rollback_locked(&directory, &journal)?;
         return Err(error);
     }
     Ok(
@@ -705,6 +776,21 @@ fn stage_prepared(
 // disposable veth layout. Never included in normal release builds.
 #[cfg(feature = "lab")]
 pub fn lab_stage(directory: &Path, seconds: u64, vlan: u16) -> Result<Value> {
+    lab_prepared(directory, seconds, vlan, Kind::Trial)
+}
+
+/// A granted assignment staged on the lab topology, into `<directory>/state`.
+#[cfg(feature = "lab")]
+pub fn lab_assign(directory: &Path, seconds: u64, vlan: u16) -> Result<Value> {
+    let state = directory.join("state");
+    if !state.exists() {
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
+    }
+    lab_prepared(&state, seconds, vlan, Kind::LabAssignment)
+}
+
+#[cfg(feature = "lab")]
+fn lab_prepared(directory: &Path, seconds: u64, vlan: u16, kind: Kind) -> Result<Value> {
     if !matches!(vlan, 40 | 50) {
         return Err("unsupported lab VLAN".into());
     }
@@ -747,7 +833,7 @@ pub fn lab_stage(directory: &Path, seconds: u64, vlan: u16) -> Result<Value> {
     let mut policy: Value =
         serde_json::from_str(include_str!("../tests/fixtures/ax88u-policy.json"))?;
     policy["guestAssignments"][0]["vlan"] = json!(vlan);
-    stage_prepared(directory, policy, observed, "wl0.1", vlan, seconds)
+    stage_prepared(directory, policy, observed, "wl0.1", vlan, seconds, kind)
 }
 
 #[cfg(test)]

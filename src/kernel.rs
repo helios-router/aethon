@@ -41,6 +41,11 @@ unsafe fn parent_death_signal() -> libc::c_int {
 
 // All callers use fixed queries or typed operations; no shell is involved.
 pub fn command(program: &str, args: &[&str]) -> Result<String> {
+    command_within(program, args, Duration::from_secs(3))
+}
+
+/// `command` with a longer deadline, for slow fixed firmware commands.
+pub fn command_within(program: &str, args: &[&str], limit: Duration) -> Result<String> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -74,7 +79,7 @@ pub fn command(program: &str, args: &[&str]) -> Result<String> {
         let mut buffer = [0; 4096];
         let mut eof = false;
         loop {
-            if start.elapsed() > Duration::from_secs(3) {
+            if start.elapsed() > limit {
                 return Err("kernel command timed out".into());
             }
             if !eof {
@@ -187,6 +192,59 @@ pub fn execute(operation: &Operation, marker: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Takes one guest BSS off the air or puts it back (Broadcom `wl`). Moving a
+/// guest between bridges keeps it down, so stations reassociate and renew
+/// their addresses on the new network instead of keeping the old lease.
+pub fn bss(slot: &str, up: bool) -> Result<()> {
+    if !crate::assign::GUEST_SLOTS.contains(&slot) {
+        return Err("only guest BSS slots may be switched".into());
+    }
+    // The namespace lab has no radios: it records the switch instead.
+    #[cfg(feature = "lab")]
+    if let Some(log) = std::env::var_os("AETHON_LAB_WL_LOG") {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(log)?;
+        writeln!(file, "{slot} {}", if up { "up" } else { "down" })?;
+        return Ok(());
+    }
+    command(
+        &tool("wl")?,
+        &["-i", slot, "bss", if up { "up" } else { "down" }],
+    )?;
+    Ok(())
+}
+
+/// Renames one Wi-Fi network the way the firmware's web interface does: the
+/// fixed `{slot}_ssid` NVRAM key, a commit, then a wireless restart.
+pub fn rename_ssid(slot: &str, ssid: &str) -> Result<()> {
+    if !crate::assign::RENAMABLE.contains(&slot) {
+        return Err("unknown Wi-Fi slot".into());
+    }
+    let nvram = tool("nvram")?;
+    let key = format!("{slot}_ssid");
+    command(&nvram, &["set", &format!("{key}={ssid}")])?;
+    if command(&nvram, &["get", &key])?.trim_end_matches('\n') != ssid {
+        return Err("NVRAM did not keep the new SSID".into());
+    }
+    command_within(&nvram, &["commit"], Duration::from_secs(20))?;
+    command_within(
+        &tool("service")?,
+        &["restart_wireless"],
+        Duration::from_secs(10),
+    )?;
+    Ok(())
+}
+
+/// Whether the owner has this guest BSS switched on in NVRAM. Aethon never
+/// brings up a BSS the owner turned off.
+pub fn bss_enabled(slot: &str) -> bool {
+    #[cfg(feature = "lab")]
+    if std::env::var_os("AETHON_LAB_WL_LOG").is_some() {
+        return true;
+    }
+    crate::nvram(&format!("{slot}_bss_enabled")).is_ok_and(|v| v == "1")
 }
 
 // Read-only conflict guard: configured ownership and observed stale state

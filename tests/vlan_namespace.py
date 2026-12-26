@@ -181,9 +181,109 @@ def test():
             subprocess.run([str(binary), "recover-ssid", str(state)], check=True)
             assert set(links()) == original
             print("PASS: pre-alias crash recovery and foreign ownership refusal", flush=True)
+            assignment_lab(binary, pathlib.Path(directory), original)
         finally:
-            if state.exists():
-                subprocess.run([str(binary), "recover-ssid", str(state)], check=True)
+            for pending in (state, pathlib.Path(directory) / "ap" / "state"):
+                if pending.exists():
+                    subprocess.run([str(binary), "recover-ssid", str(pending)], check=True)
+
+
+def assignment_lab(binary, directory, original):
+    """A granted assignment: stage, confirm, then survive restarts and reboots."""
+    ap = directory / "ap"
+    ap.mkdir(mode=0o700)
+    wl = directory / "wl.log"
+    env = {**os.environ, "AETHON_LAB_WL_LOG": str(wl)}
+
+    def aethon(*args, check=True):
+        result = subprocess.run([str(binary), *map(str, args)], env=env, capture_output=True, text=True)
+        assert result.returncode == 0 or not check, result.stderr
+        return result
+
+    def reconcile():
+        return json.loads(aethon("reconcile", ap).stdout)["assignments"][0]
+
+    def switches():
+        lines = wl.read_text().splitlines() if wl.exists() else []
+        wl.unlink(missing_ok=True)
+        return lines
+
+    def forwarding(tag):
+        check_traffic("client0", SWITCH_VLAN, "nativepeer", tag + b"-out")
+        check_traffic(SWITCH_VLAN, "client0", "nativepeer", tag + b"-in")
+        check_traffic("switch0", "nativepeer", "client0", tag + b"-native")
+
+    aethon("grant", ap, "--uplink", "eth0", "--management-vlan", "30", "wl0.1", VLAN)
+    staged = json.loads(aethon("lab-assign", ap, "30", VLAN).stdout)
+    marker = staged["marker"]
+    bridge, tagged = "aeb" + marker[7:19], "aev" + marker[7:19]
+    assert switches() == ["wl0.1 down", "wl0.1 up"]
+    forwarding(b"aethon-staged")
+    assert aethon("lab-confirm", ap, "aethon-" + "0" * 32, check=False).returncode != 0
+    confirmed = json.loads(aethon("lab-confirm", ap, marker).stdout)
+    assert confirmed["confirmed"] and not (ap / "state" / "journal.json").exists()
+    saved = json.loads((ap / "assignments.json").read_text())["assignments"]
+    assert saved == [{"slot": "wl0.1", "vlan": VLAN, "uplink": "eth0", "marker": marker}]
+    # Confirming again is harmless; the watchdog stands down without rolling back.
+    aethon("lab-confirm", ap, marker)
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        status = json.loads(aethon("trial-status", ap / "state").stdout)
+        if (status.get("watchdog") or {}).get("phase") == "journal-cleared":
+            break
+        time.sleep(0.25)
+    else:
+        raise AssertionError("watchdog did not stand down after confirm")
+    # Wait out the original rollback deadline.
+    time.sleep(staged["rollbackAfterSeconds"] + 2)
+    assert links()["wl0.1"]["master"] == bridge and switches() == []
+    forwarding(b"aethon-confirmed")
+    assert reconcile()["state"] == "active" and switches() == []
+    print("PASS: confirmed assignment outlives its rollback deadline", flush=True)
+
+    # Firmware wireless restart: the guest is put back into br0, Aethon's links remain.
+    ip("link", "set", "dev", "wl0.1", "nomaster")
+    ip("link", "set", "dev", "wl0.1", "master", "br0")
+    assert reconcile()["state"] == "repaired" and switches() == ["wl0.1 down", "wl0.1 up"]
+    assert links()["wl0.1"]["master"] == bridge
+    assert reconcile()["state"] == "active"
+    forwarding(b"aethon-restart")
+    # Reboot: the owned links are gone and the guest is in br0.
+    ip("link", "del", "dev", tagged)
+    ip("link", "del", "dev", bridge)
+    ip("link", "set", "dev", "wl0.1", "master", "br0")
+    assert reconcile()["state"] == "repaired" and switches() == ["wl0.1 down", "wl0.1 up"]
+    assert links()["wl0.1"]["master"] == bridge and links()[tagged]["master"] == bridge
+    forwarding(b"aethon-reboot")
+    print("PASS: reconcile restores the assignment after a wireless restart and a reboot", flush=True)
+
+    # Something Aethon does not own holds the guest: report it, change nothing.
+    ip("link", "add", "name", "brmanual", "type", "bridge")
+    ip("link", "set", "dev", "wl0.1", "master", "brmanual")
+    result = reconcile()
+    assert result["state"] == "error" and "brmanual" in result["error"], result
+    assert links()["wl0.1"]["master"] == "brmanual" and switches() == []
+    # A guest stranded in br0 without its grant is kept off the air.
+    ip("link", "set", "dev", "wl0.1", "master", "br0")
+    ip("link", "del", "dev", "brmanual")
+    grants = (ap / "grants.json").read_text()
+    (ap / "grants.json").write_text(grants.replace(f'"vlan":{VLAN}', '"vlan":99'))
+    result = reconcile()
+    assert result["state"] == "error" and links()["wl0.1"]["master"] == "br0"
+    assert switches() == ["wl0.1 down"]
+    (ap / "grants.json").write_text(grants)
+    assert reconcile()["state"] == "repaired" and links()["wl0.1"]["master"] == bridge
+    switches()
+    print("PASS: foreign owners are left alone and an ungranted guest is kept down", flush=True)
+
+    assert aethon("revoke", ap, "wl0.1", VLAN, check=False).returncode != 0
+    aethon("unassign", ap, "wl0.1")
+    assert set(links()) == original and links()["wl0.1"]["master"] == "br0"
+    assert json.loads((ap / "assignments.json").read_text())["assignments"] == []
+    check_traffic("client0", "nativepeer", SWITCH_VLAN, b"aethon-unassigned")
+    aethon("revoke", ap, "wl0.1", VLAN)
+    assert not (ap / "grants.json").exists()
+    print("PASS: local unassign restores br0 and removes owned links", flush=True)
 
 
 if __name__ == "__main__":

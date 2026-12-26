@@ -1,56 +1,78 @@
 //! Pure fuzz targets: no firmware calls, network sockets or filesystem writes.
 use super::*;
-use std::cell::Cell;
 
 const TEST_TOKEN: &[u8] = b"aethon-fixture-only";
 
 fn http(data: &[u8]) {
     let verifier = verifier(TEST_TOKEN);
-    let called = Cell::new(false);
-    let (code, body) = route(data, verifier.as_bytes(), || {
-        called.set(true);
-        Ok(json!({"wirelessClients":[]}))
-    });
-    assert!(matches!(code, 200 | 400 | 401 | 404 | 503));
-    let mut headers = [httparse::EMPTY_HEADER; 24];
-    let mut request = httparse::Request::new(&mut headers);
-    let complete =
-        matches!(request.parse(data), Ok(httparse::Status::Complete(n)) if n == data.len());
-    if code == 200 || called.get() {
-        assert!(complete);
-        assert_eq!(request.method, Some("GET"));
-        assert!(matches!(
-            request.path,
-            Some("/v1/capabilities" | "/v1/inventory" | "/v1/clients")
-        ));
-        let auth: Vec<_> = request
-            .headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case("authorization"))
-            .collect();
-        assert_eq!(auth.len(), 1);
-        assert_eq!(auth[0].value, b"Bearer aethon-fixture-only");
-        assert!(data.len() <= 8192);
-        let lengths: Vec<_> = request
-            .headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
-            .collect();
-        assert!(lengths.is_empty() || (lengths.len() == 1 && lengths[0].value == b"0"));
-        assert!(!request
-            .headers
-            .iter()
-            .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding")));
-    }
-    if called.get() {
-        assert!(matches!(
-            request.path,
-            Some("/v1/inventory" | "/v1/clients")
-        ));
-    }
-    if code == 200 && request.path == Some("/v1/capabilities") {
-        assert_eq!(body["writeSupported"], false);
-        assert_eq!(body["assignmentMethods"], json!([]));
+    for writes in [false, true] {
+        let agent = Fixture::new(writes);
+        let (code, body) = route(data, verifier.as_bytes(), &agent);
+        assert!(matches!(code, 200 | 400 | 401 | 403 | 404 | 429 | 503));
+        let mut headers = [httparse::EMPTY_HEADER; 24];
+        let mut request = httparse::Request::new(&mut headers);
+        let head = match request.parse(data) {
+            Ok(httparse::Status::Complete(n)) => Some(n),
+            _ => None,
+        };
+        let called = agent.called.get();
+        if code == 200 || called.is_some() {
+            let head = head.expect("complete request");
+            let auth: Vec<_> = request
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("authorization"))
+                .collect();
+            assert_eq!(auth.len(), 1);
+            assert_eq!(auth[0].value, b"Bearer aethon-fixture-only");
+            assert!(data.len() <= 8192);
+            assert!(data.len() - head <= MAX_BODY);
+            assert!(!request
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding")));
+            let lengths: Vec<_> = request
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
+                .collect();
+            assert!(lengths.len() <= 1);
+            if request.method != Some("POST") {
+                assert_eq!(data.len(), head);
+            }
+        }
+        let path = request.path.unwrap_or_default();
+        let transaction = path.starts_with("/v1/transactions/aethon-");
+        match called {
+            None => {}
+            Some("survey") => assert!(matches!(path, "/v1/inventory" | "/v1/clients")),
+            Some("assignments") => assert_eq!(path, "/v1/assignments"),
+            Some("transaction") => assert!(transaction && request.method == Some("GET")),
+            Some(name) => {
+                assert_eq!(request.method, Some("POST"));
+                match name {
+                    "plan" => assert_eq!(path, "/v1/assignments/plan"),
+                    "stage" => assert_eq!(path, "/v1/assignments/stage"),
+                    "confirm" => assert!(transaction && path.ends_with("/confirm")),
+                    "rollback" => assert!(transaction && path.ends_with("/rollback")),
+                    "rename" => assert_eq!(path, "/v1/ssids/rename"),
+                    other => panic!("unexpected agent call {other}"),
+                }
+            }
+        }
+        // Only an AP with grants ever reports or performs a write.
+        if code == 200 && path == "/v1/capabilities" && !writes {
+            assert_eq!(body["writeSupported"], false);
+            assert_eq!(body["assignmentMethods"], json!([]));
+        }
+        if !writes
+            && matches!(
+                called,
+                Some("plan" | "stage" | "confirm" | "rollback" | "rename")
+            )
+        {
+            assert_eq!(code, 403);
+        }
     }
 }
 

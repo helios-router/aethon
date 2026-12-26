@@ -40,6 +40,9 @@ const FILES: [&str; 6] = [
     "serve.sh",
     "serve.pid",
 ];
+/// Owner grants, confirmed VLAN assignments and their transaction state
+/// outlive a new certificate and token, because their links stay in place.
+const KEPT: [&str; 3] = ["grants.json", "assignments.json", "state"];
 
 // DER-encoded AlgorithmIdentifiers (RFC 5758 ecdsa-with-SHA256, RFC 5480 P-256).
 const ECDSA_SHA256: &[u8] = &[
@@ -453,6 +456,14 @@ pub fn setup(
         remove(&staged);
         return Err(e);
     }
+    if exists && fs::symlink_metadata(directory.join("state/journal.json")).is_ok() {
+        remove(&staged);
+        return Err(format!(
+            "a VLAN change on this AP is still pending; wait for it to be confirmed or rolled back, or run `aethon recover-ssid {}/state`",
+            directory.display()
+        )
+        .into());
+    }
     if exists {
         // The old listener holds the port; stop it before checking the port.
         if let Err(e) = stop(directory) {
@@ -472,9 +483,56 @@ pub fn setup(
     if exists {
         let old = PathBuf::from(format!("{}.old", directory.display()));
         remove(&old);
-        fs::rename(directory, &old)?;
-        fs::rename(&staged, directory)?;
-        remove(&old);
+        if fs::symlink_metadata(&old).is_ok() {
+            remove(&staged);
+            return Err(format!(
+                "{} is left over from an earlier setup; remove it and run setup again",
+                old.display()
+            )
+            .into());
+        }
+        // No change may start while the state moves; recheck under the lock now
+        // that the old listener is stopped.
+        let state = directory.join("state");
+        let _lock = match state.is_dir() {
+            true => Some(crate::trial::lock(&state)?),
+            false => None,
+        };
+        if fs::symlink_metadata(state.join("journal.json")).is_ok() {
+            remove(&staged);
+            let _ = start(directory, bind);
+            return Err("a VLAN change on this AP started meanwhile; run setup again once it is confirmed or rolled back".into());
+        }
+        let mut moved = Vec::new();
+        let restore = |moved: &[&str]| {
+            for name in moved {
+                let _ = fs::rename(staged.join(name), directory.join(name));
+            }
+        };
+        for name in KEPT {
+            if fs::symlink_metadata(directory.join(name)).is_err() {
+                continue;
+            }
+            if let Err(e) = fs::rename(directory.join(name), staged.join(name)) {
+                restore(&moved);
+                remove(&staged);
+                return Err(e.into());
+            }
+            moved.push(name);
+        }
+        if let Err(e) = fs::rename(directory, &old) {
+            restore(&moved);
+            remove(&staged);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&staged, directory) {
+            let _ = fs::rename(&old, directory);
+            restore(&moved);
+            remove(&staged);
+            return Err(e.into());
+        }
+        // Only the previous setup's own files and stray temporaries remain.
+        let _ = fs::remove_dir_all(&old);
     } else {
         fs::rename(&staged, directory)?;
     }

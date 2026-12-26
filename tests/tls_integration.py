@@ -43,10 +43,10 @@ with tempfile.TemporaryDirectory() as directory:
         context = ssl.create_default_context(cafile=str(cert))
         token = (keys / "token").read_text().strip()
         auth = f"Authorization: Bearer {token}\r\n"
-        def request(method, path, headers="", timeout=5):
+        def request(method, path, headers="", timeout=5, body=""):
             with socket.create_connection(("127.0.0.1", port), timeout=timeout) as raw:
                 with context.wrap_socket(raw, server_hostname="localhost") as stream:
-                    stream.sendall(f"{method} {path} HTTP/1.1\r\n{headers}\r\n".encode())
+                    stream.sendall(f"{method} {path} HTTP/1.1\r\n{headers}\r\n{body}".encode())
                     with stream.makefile("rb") as response:
                         status = int(response.readline().split()[1])
                         fields = {}
@@ -66,7 +66,15 @@ with tempfile.TemporaryDirectory() as directory:
         except ssl.SSLCertVerificationError:
             pass
         assert request("GET", "/v1/capabilities", auth + auth)[0] == 401
-        assert request("POST", "/v1/assignments/stage", auth)[0] == 404
+        # Without owner grants the API stays read-only; write bodies are typed.
+        stage = '{"slot":"wl0.1","vlan":40,"seconds":60}'
+        sized = auth + f"Content-Length: {len(stage)}\r\n"
+        assert request("POST", "/v1/assignments/stage", sized, body=stage)[0] == 403
+        assert request("POST", "/v1/assignments/stage", auth)[0] == 400
+        assert request("POST", "/v1/assignments/stage", sized, body=stage.replace("60", "61")[:-1] + ",")[0] == 400
+        assert request("POST", "/v1/grants", sized, body=stage)[0] == 404
+        # A body that never arrives times out without holding the listener.
+        assert request("POST", "/v1/assignments/stage", auth + "Content-Length: 40\r\n", timeout=10)[0] == 400
         assert request("GET", "/v1/capabilities", auth + "Content-Length: 1\r\n")[0] == 400
         assert request("GET", "/v1/capabilities", auth + "Transfer-Encoding: chunked\r\n")[0] == 400
         # A different local IP must be rejected before the TLS handshake.
