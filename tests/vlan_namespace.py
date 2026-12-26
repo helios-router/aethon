@@ -16,6 +16,10 @@ import time
 import subprocess
 import sys
 
+# These checks are asserts, many of which also run the agent: never skip them.
+if not __debug__:
+    raise SystemExit("run without python -O: these tests rely on assert")
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ETHERTYPE = 0x88B5
 VLAN = int(os.environ.get("AETHON_LAB_VLAN", "50"))
@@ -135,7 +139,8 @@ def test():
             status = json.loads(subprocess.check_output([str(binary), "trial-status", str(state)]))
             assert status["pending"] and status["watchdogRunning"]
             os.kill(status["watchdog"]["pid"], signal.SIGHUP)
-            assert json.loads(subprocess.check_output([str(binary), "trial-status", str(state)]))["watchdogRunning"]
+            status = json.loads(subprocess.check_output([str(binary), "trial-status", str(state)]))
+            assert status["watchdogRunning"]
             assert links()["eth0"]["master"] == "br0"
             check_traffic("client0", SWITCH_VLAN, "nativepeer", b"aethon-guest-out")
             check_traffic(SWITCH_VLAN, "client0", "nativepeer", b"aethon-guest-in")
@@ -157,7 +162,8 @@ def test():
             while (state / "journal.json").exists() and time.monotonic() < deadline:
                 time.sleep(0.25)
             assert not (state / "journal.json").exists(), "watchdog failed"
-            assert json.loads(subprocess.check_output([str(binary), "trial-status", str(state)]))["watchdog"]["phase"] == "recovered"
+            status = json.loads(subprocess.check_output([str(binary), "trial-status", str(state)]))
+            assert status["watchdog"]["phase"] == "recovered"
             assert set(links()) == original
             assert links()["wl0.1"]["master"] == "br0"
             check_traffic("client0", "nativepeer", SWITCH_VLAN, b"aethon-restored")

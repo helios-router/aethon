@@ -11,6 +11,10 @@ import tempfile
 import threading
 import time
 
+# These checks are asserts, many of which also run the agent: never skip them.
+if not __debug__:
+    raise SystemExit("run without python -O: these tests rely on assert")
+
 binary = pathlib.Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as directory:
     root = pathlib.Path(directory)
@@ -27,7 +31,8 @@ with tempfile.TemporaryDirectory() as directory:
         port = sock.getsockname()[1]
     args = [binary, "serve", f"127.0.0.1:{port}", "127.0.0.1", cert, key, keys / "token.sha256"]
     key.chmod(0o644)
-    assert subprocess.run(args, capture_output=True, timeout=5).returncode != 0
+    refused = subprocess.run(args, capture_output=True, timeout=5)
+    assert refused.returncode != 0
     key.chmod(0o600)
     process = subprocess.Popen(args)
     try:
@@ -40,7 +45,12 @@ with tempfile.TemporaryDirectory() as directory:
                 time.sleep(0.05)
         else:
             raise AssertionError("listener failed to start")
-        context = ssl.create_default_context(cafile=str(cert))
+        def client(cafile=None):
+            # Aethon speaks TLS 1.2 and 1.3 only; never let the tests negotiate less.
+            created = ssl.create_default_context(cafile=cafile)
+            created.minimum_version = ssl.TLSVersion.TLSv1_2
+            return created
+        context = client(str(cert))
         token = (keys / "token").read_text().strip()
         auth = f"Authorization: Bearer {token}\r\n"
         def request(method, path, headers="", timeout=5, body=""):
@@ -61,10 +71,10 @@ with tempfile.TemporaryDirectory() as directory:
         assert request("GET", "/v1/capabilities", auth + "Content-Length: 0\r\nContent-Length: 0\r\n")[0] == 400
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
-                with ssl.create_default_context().wrap_socket(raw, server_hostname="localhost"):
+                with client().wrap_socket(raw, server_hostname="localhost"):
                     raise AssertionError("untrusted certificate accepted")
         except ssl.SSLCertVerificationError:
-            pass
+            pass  # expected: the system trust store does not know Aethon's certificate
         assert request("GET", "/v1/capabilities", auth + auth)[0] == 401
         # Without owner grants the API stays read-only; write bodies are typed.
         stage = '{"slot":"wl0.1","vlan":40,"seconds":60}'
@@ -84,7 +94,7 @@ with tempfile.TemporaryDirectory() as directory:
                 with context.wrap_socket(raw, server_hostname="localhost"):
                     raise AssertionError("unexpected peer admitted")
         except (ssl.SSLError, ConnectionResetError):
-            pass
+            pass  # expected: the listener refuses other peers before the handshake
         # A client that resets its connection immediately must not stop the listener.
         for _ in range(20):
             raw = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -103,7 +113,7 @@ with tempfile.TemporaryDirectory() as directory:
                         time.sleep(1)
                         raw.sendall(b"\0")
             except OSError:
-                pass
+                pass  # expected: the listener drops the trickling client at its deadline
         slow = threading.Thread(target=trickle, daemon=True)
         slow.start()
         time.sleep(0.5)

@@ -22,7 +22,7 @@ work=$PWD/build/openwrt-smoke
 mkdir -p "$work/source" "$work/binaries" "$work/cargo"
 cp Cargo.toml Cargo.lock "$work/source/"
 cp -R src tests "$work/source/"
-cp scripts/build-router-worker.sh "$work/source/"
+cp scripts/build-router-worker.sh scripts/zig-requirements.txt "$work/source/"
 
 if "$local_build"; then
   zig=${AETHON_ZIG:-$work/zig/ziglang/zig}
@@ -45,7 +45,7 @@ else
     if [ ! -x /work/zig/ziglang/zig ]; then
       apt-get update -qq
       apt-get install -y -qq python3-pip
-      python3 -m pip install --target /work/zig ziglang==0.13.0
+      python3 -m pip install --no-deps --require-hashes --target /work/zig -r zig-requirements.txt
     fi
     export AETHON_ZIG=/work/zig/ziglang/zig AETHON_OUTPUT=/work/binaries CARGO_HOME=/work/cargo
     bash build-router-worker.sh "$@"
