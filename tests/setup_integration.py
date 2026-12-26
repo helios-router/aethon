@@ -27,6 +27,10 @@ def setup(*args):
     return subprocess.run([binary, "setup", *map(str, args)], capture_output=True, text=True, timeout=30)
 
 
+def run_aethon(*args):
+    return subprocess.run([binary, *map(str, args)], capture_output=True, text=True, timeout=30)
+
+
 def fingerprint_from(output):
     found = re.findall(r"^\s*(?:Certificate SHA-256:\s*)?([0-9a-f]{64})$", output, re.M)
     assert len(found) == 1, output
@@ -48,8 +52,8 @@ def get(port, token):
                 response += chunk
     status = int(response.split(b" ", 2)[1])
     body = json.loads(response.split(b"\r\n\r\n", 1)[1]) if status == 200 else None
-    assert body is None or body["writeSupported"] is False
-    return status, pin
+    assert body is None or isinstance(body["writeSupported"], bool)
+    return status, pin, body
 
 
 def wait_for(port):
@@ -87,7 +91,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert (ap / name).stat().st_mode & 0o777 == mode, name
         subprocess.run(["openssl", "x509", "-in", ap / "cert.pem", "-noout"], check=True)
         wait_for(port)
-        assert get(port, token) == (200, pin)
+        assert get(port, token)[:2] == (200, pin)
         assert get(port, "0" * 64)[0] == 401
 
         # An existing setup is never overwritten implicitly.
@@ -102,6 +106,20 @@ with tempfile.TemporaryDirectory() as tmp:
         assert setup("--replace", foreign, "127.0.0.1", f"127.0.0.1:{free_port()}").returncode != 0
         assert foreign.is_dir()
 
+        # Owner grants survive re-pairing; a pending VLAN change blocks it.
+        granted = run_aethon("grant", ap, "--uplink", "eth0", "--management-vlan", "30", "wl0.1", "40")
+        assert granted.returncode == 0, granted.stderr
+        grants = (ap / "grants.json").read_text()
+        assert (ap / "grants.json").stat().st_mode & 0o777 == 0o600
+        assert run_aethon("grant", ap, "--uplink", "eth1", "wl0.1", "50").returncode != 0
+        assert run_aethon("grant", ap, "wl0.1", "30").returncode != 0  # the management VLAN
+        journal = ap / "state" / "journal.json"
+        journal.write_text("{}")
+        blocked = setup("--verifier", verifier, "--replace", ap, "127.0.0.1", bind)
+        assert blocked.returncode != 0 and "pending" in blocked.stderr, blocked.stderr
+        journal.unlink()
+        wait_for(port)
+
         # Re-pairing replaces the keys and the running listener in place.
         token2 = secrets.token_hex(32)
         result = setup("--verifier", hashlib.sha256(token2.encode()).hexdigest(), "--replace", "--start",
@@ -110,9 +128,20 @@ with tempfile.TemporaryDirectory() as tmp:
         pin2 = fingerprint_from(result.stdout)
         assert pin2 != pin
         wait_for(port)
-        assert get(port, token2) == (200, pin2)
+        assert get(port, token2)[:2] == (200, pin2)
+        assert get(port, token2)[2]["grants"] == [{"slot": "wl0.1", "vlan": 40}]
         assert get(port, token)[0] == 401
         assert not (root / "aethon.new").exists() and not (root / "aethon.old").exists()
+        assert (ap / "grants.json").read_text() == grants and (ap / "state").is_dir()
+        assert run_aethon("grant", ap, "--ssid-name", "wl0.1").returncode == 0
+        assert run_aethon("grant", ap, "--ssid-name", "eth0").returncode != 0
+        assert get(port, token2)[2]["ssidRename"] == ["wl0.1"]
+        assert run_aethon("revoke", ap, "wl0.1", "40").returncode == 0
+        body = get(port, token2)[2]
+        assert body["grants"] == [] and body["writeSupported"] is True
+        assert run_aethon("revoke", ap, "--ssid-name", "wl0.1").returncode == 0
+        assert not (ap / "grants.json").exists()
+        assert get(port, token2)[2]["writeSupported"] is False
 
         # Without a verifier the AP generates the token and shows it once.
         manual = root / "manual"
@@ -124,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.Popen(["/bin/sh", manual / "serve.sh"], start_new_session=True)
         started.append(manual)
         wait_for(port3)
-        assert get(port3, shown) == (200, fingerprint_from(result.stdout))
+        assert get(port3, shown)[:2] == (200, fingerprint_from(result.stdout))
         print("PASS: setup provisioning, pinned pairing, port and directory safety, replacement")
     finally:
         for directory in started:

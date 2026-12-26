@@ -45,7 +45,9 @@ credential. Store all usable credentials outside the HeliOS configuration repo.
 - Production write requests require both a per-AP bearer credential and
   mutual TLS using a separately provisioned controller client certificate.
   The AP pins the controller's client identity and the controller pins the AP.
-  Until mutual TLS is implemented, the API remains read-only. The
+  Mutual TLS is not implemented yet. The alpha assignment API (below)
+  accepts the bearer credential alone, bounded by AP-local grants; adding
+  mutual TLS remains a requirement before calling writes production-ready. The
   owner may rotate or revoke it locally. Rotation invalidates the old verifier
   after the new key has been proven usable. Revocation cancels pending writes
   and rolls them back. Local grant changes and credential recovery never require
@@ -105,7 +107,8 @@ The following constraints apply at the privileged operation boundary:
   operations, reads root/owner-only policy and independently validates each
   plan and current state. The worker accepts only typed operations and
   resolves interface names from local discovery and policy. Until this
-  separation and its IPC controls are qualified on hardware, expose no writes.
+  separation and its IPC controls are qualified on hardware, writes stay
+  alpha: the current agent runs the listener and the worker in one process.
 - Bind only to the selected management address, restrict controller source
   addresses at the AP, and enforce bounded connections, requests, command
   timeouts, plan counts and a local write cooldown. An attacker must not be
@@ -445,12 +448,125 @@ is a potential conflict to discover; integration would require an explicit,
 supported contract. Respect upstream licenses if reusing source.
 
 Current development API supports only authenticated GET capabilities and
-inventory. Capabilities explicitly indicate writeSupported=false and empty
-assignmentMethods. Inventory includes firmwareBuild and nonsecret SSID slot
+inventory, plus the guest SSID assignment API when the owner has granted
+assignments (see below); without grants, capabilities indicate
+writeSupported=false and empty assignmentMethods. Inventory includes firmwareBuild and nonsecret SSID slot
 observations; missing metadata is null or omitted from the slot list. The
 local keygen command creates a new private directory containing token and
 token.sha256 for manual development pairing. Automatic enrollment, station
-associations, mTLS, VLAN planner and write operations remain pending.
+VLAN assignment, mTLS and privilege separation remain pending.
+
+## Guest SSID assignments (alpha)
+
+A paired controller can move a guest SSID onto a tagged VLAN and keep it
+there, but only within grants the owner sets on the AP. Writes are limited to
+the qualified original RT-AX88U on Merlin 388.13 in AP mode.
+
+### Owner commands (on the AP)
+
+```sh
+aethon grant /jffs/aethon --uplink eth0 --management-vlan 30 wl0.1 40
+aethon assignments /jffs/aethon        # grants, assignments, pending change
+aethon revoke /jffs/aethon wl0.1 40    # also rolls back a pending change
+aethon unassign /jffs/aethon wl0.1     # back to br0; local only
+aethon grant /jffs/aethon --ssid-name wl0.1    # allow renaming this network
+aethon revoke /jffs/aethon --ssid-name wl0.1
+```
+
+The first grant fixes the uplink and the protected management VLAN. The uplink
+is the native management trunk port that `aethon uplink-proof CONTROLLER_IP`
+shows. Each grant is one exact slot and VLAN pair, never a cross-product.
+Grants live in `grants.json` beside the token, and no HTTP request can create
+or change them. `aethon setup --replace` keeps grants and assignments, and
+refuses to run while a change is pending.
+
+### Controller API
+
+| Method and path | Body | Result |
+| --- | --- | --- |
+| GET /v1/capabilities | | `writeSupported`, `assignmentMethods` (`["ssid"]` with grants), `grants`, `managementVlan` |
+| GET /v1/assignments | | Grants, confirmed assignments with live state (`active`, `drift`, `error`) and any pending transaction |
+| POST /v1/assignments/plan | `{"slot":"wl0.1","vlan":40}` | Preview of the operations and rollback, associated clients, `apIsolate`, add-on conflicts |
+| POST /v1/assignments/stage | `{"slot":"wl0.1","vlan":40,"seconds":120}` | `transaction` ID and `confirmWithinSeconds` (30–300) |
+| GET /v1/transactions/{id} | | Phase, seconds left and watchdog state; `confirmed` afterwards |
+| POST /v1/transactions/{id}/confirm | empty or `{}` | Makes the assignment permanent |
+| POST /v1/transactions/{id}/rollback | empty or `{}` | Restores br0 now |
+| POST /v1/ssids/rename | `{"slot":"wl0.1","ssid":"New name"}` | `{"slot","ssid","restartingWireless":true}` |
+
+Capabilities also list `ssidRename`, the slots the owner allows renaming
+(main networks `wl0`, `wl1` and guest slots), with the `ssid:rename`
+permission. A rename sets only the fixed `{slot}_ssid` NVRAM key, commits
+NVRAM and restarts wireless, as the web
+interface does. Every radio on the AP drops for a while, devices must rejoin
+the network by its new name, and reconcile moves assigned guests back onto
+their VLANs afterwards. Renames share the change cooldown and are refused
+while a VLAN change is pending.
+
+An SSID must be 1–32 bytes of UTF-8 that shows as itself wherever it is
+displayed or logged. Aethon and HeliOS refuse the same characters: controls
+(C0, DEL, C1), invisible and direction formatting (zero-width characters,
+U+200B–U+200F, U+2028–U+202F including the bidirectional overrides,
+U+2060–U+206F, U+FEFF, U+00AD, U+034F, U+061C), spaces other than U+0020
+(U+00A0, U+1680, U+2000–U+200A, U+202F, U+205F, U+3000), Hangul and
+Mongolian fillers and selectors (U+115F, U+1160, U+3164, U+FFA0, U+17B4,
+U+17B5, U+180B–U+180F), variation selectors other than the emoji one
+(U+FE00–U+FE0E), all of plane 14 (U+E0000–U+E0FFF: tag characters and the
+supplementary variation selectors), the
+interlinear and shorthand formatting controls (U+FFF0–U+FFFB,
+U+1BCA0–U+1BCA3, U+1D173–U+1D17A) and private use (U+E000–U+F8FF, planes
+15 and 16). A name may not begin or end with a space. Accents, other scripts
+and single emoji are allowed; emoji joined with U+200D are not.
+
+Bodies are strict JSON objects of at most 1024 bytes; unknown or missing keys
+are rejected. Errors are `{"error": "..."}`: 403 for anything not granted, 409
+for state conflicts and 429 during the cooldown. Stage reruns every check
+against live state: the grant, qualification, the planner, the uplink proof
+against the controller's address and add-on conflicts. So there is no plan ID
+to replay. Stage can take several seconds, so use a client timeout of at least
+30 seconds.
+
+### Lifecycle
+
+1. Stage takes the guest BSS down, builds a marked bridge and a tagged link on
+   the granted uplink, moves the guest into the bridge and brings the BSS back
+   up. Stations then reassociate and renew on the new VLAN. The independent
+   watchdog from local trials rolls the change back at the deadline unless it
+   is confirmed.
+2. The controller verifies the result, for example a station's DHCP lease on
+   the target subnet, then confirms. Confirm requires the grant to still exist
+   and the staged topology to read back exactly as staged. It records the
+   assignment in `assignments.json`, and the watchdog stands down.
+3. `serve` re-applies confirmed assignments every three seconds. After a reboot
+   it rebuilds the owned links, and after a firmware wireless restart it moves
+   the guest out of br0 again. If an assigned guest is in br0 and cannot be
+   moved, its BSS is taken down rather than left on the management LAN. The
+   same happens when the grants, the assignments or the interface state
+   cannot be read; an unreadable grants file grants nothing. Stage, rollback
+   and reconcile bring a BSS up only if its NVRAM `bss_enabled` is 1. A
+   bridge or link that Aethon does not own is reported and never touched.
+   Reconcile also clears a transaction left over from before a reboot.
+   Re-applying only happens while `serve` runs: in the seconds after boot
+   before it starts, or while its supervisor restarts it, an assigned guest
+   can sit on br0.
+4. Only one slot per VLAN and one transaction at a time, with a 60-second
+   cooldown after each. To move an assigned guest to another VLAN, or back to
+   br0, run `aethon unassign` on the AP first. Over HTTP, that would let a
+   controller put a guest onto the management LAN.
+
+Every write request is logged (`aethon: write "POST ..." -> code`) through the
+setup's syslog pipe, without credentials.
+
+### Still open before writes leave alpha
+
+- Mutual TLS for write requests, so that a stolen bearer token alone cannot
+  write.
+- Privilege separation between the network-facing listener and the worker.
+- Hardware qualification of reconcile after a reboot and after a wireless
+  restart on the RT-AX88U. The namespace lab covers both on Linux bridges.
+- Moving an assigned guest directly between two granted VLANs.
+- Running `aethon reconcile` from the firmware's boot and wireless-restart
+  hooks as well, to close the window before `serve` starts.
+- Hardware qualification of SSID renaming.
 
 See [HeliOS handoff](helios-handoff.md) for the controller-side implementation
 contract. Keep the design and implementation status in this docs directory.
@@ -465,7 +581,7 @@ indicates a partial or unavailable association survey, not an empty AP.
 The capabilities response advertises clientDiscovery=true. The underlying
 driver queries and their format are documented in [AX88U observations](ax88u-observations.md).
 Firmware command deadlines and hardware verification of the expanded agent
-remain pending. The write capability remains disabled.
+remain pending.
 
 ### AX88U qualification result
 

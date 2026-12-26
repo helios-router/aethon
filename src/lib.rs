@@ -1,5 +1,8 @@
-//! Read-only router management agent. All firmware queries are local and fixed.
-//! Asuswrt-Merlin 388 in AP mode is qualified; other platforms are untested.
+//! Router management agent. All firmware queries are local and fixed.
+//! Asuswrt-Merlin 388 in AP mode is qualified; other platforms are untested
+//! and read-only. A paired controller may stage and confirm guest SSID to
+//! VLAN assignments only within grants the owner sets on the AP itself.
+mod assign;
 mod kernel;
 mod planner;
 mod platform;
@@ -291,21 +294,151 @@ fn keygen(directory: &Path) -> Result<()> {
     result
 }
 
-fn route(data: &[u8], token: &[u8], read: impl FnOnce() -> Result<Value>) -> (u16, Value) {
+/// Everything the HTTP API can reach. `assign::Live` is the AP itself.
+pub(crate) trait Agent {
+    fn survey(&self) -> Result<Value>;
+    fn capabilities(&self) -> Value;
+    fn assignments(&self) -> Result<Value>;
+    fn plan(&self, slot: &str, vlan: u16) -> Result<Value>;
+    fn stage(&self, slot: &str, vlan: u16, seconds: u64) -> Result<Value>;
+    fn transaction(&self, id: &str) -> Result<Option<Value>>;
+    fn confirm(&self, id: &str) -> Result<Value>;
+    fn rollback(&self, id: &str) -> Result<Value>;
+    fn rename(&self, slot: &str, ssid: &str) -> Result<Value>;
+}
+
+impl Agent for assign::Live {
+    fn survey(&self) -> Result<Value> {
+        survey()
+    }
+    fn capabilities(&self) -> Value {
+        assign::Live::capabilities(self)
+    }
+    fn assignments(&self) -> Result<Value> {
+        assign::Live::assignments(self)
+    }
+    fn plan(&self, slot: &str, vlan: u16) -> Result<Value> {
+        assign::Live::plan(self, slot, vlan)
+    }
+    fn stage(&self, slot: &str, vlan: u16, seconds: u64) -> Result<Value> {
+        assign::Live::stage(self, slot, vlan, seconds)
+    }
+    fn transaction(&self, id: &str) -> Result<Option<Value>> {
+        assign::Live::transaction(self, id)
+    }
+    fn confirm(&self, id: &str) -> Result<Value> {
+        assign::Live::confirm(self, id)
+    }
+    fn rollback(&self, id: &str) -> Result<Value> {
+        assign::Live::rollback(self, id)
+    }
+    fn rename(&self, slot: &str, ssid: &str) -> Result<Value> {
+        assign::Live::rename(self, slot, ssid)
+    }
+}
+
+/// Largest accepted request body; only small, typed JSON objects are sent.
+const MAX_BODY: usize = 1024;
+
+fn content_length(value: &[u8]) -> Option<usize> {
+    std::str::from_utf8(value)
+        .ok()
+        .filter(|v| !v.is_empty() && v.len() <= 5 && v.bytes().all(|c| c.is_ascii_digit()))?
+        .parse()
+        .ok()
+}
+
+/// How many bytes the request in `data` needs, once its headers are in.
+/// Only POST waits for a body; route() rejects a body on anything else.
+fn request_length(data: &[u8]) -> Option<usize> {
+    let mut fields = [httparse::EMPTY_HEADER; 24];
+    let mut req = httparse::Request::new(&mut fields);
+    match req.parse(data) {
+        Ok(httparse::Status::Complete(head)) if req.method == Some("POST") => {
+            let body = req
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+                .and_then(|h| content_length(h.value))
+                .unwrap_or(0);
+            Some(head + body.min(MAX_BODY + 1))
+        }
+        Ok(httparse::Status::Complete(head)) => Some(head),
+        Ok(httparse::Status::Partial) => None,
+        Err(_) => Some(data.len()),
+    }
+}
+
+/// A JSON object body with only `allowed` keys and every `required` one.
+fn object(
+    body: &[u8],
+    allowed: &[&str],
+    required: &[&str],
+) -> Option<serde_json::Map<String, Value>> {
+    let Value::Object(map) = serde_json::from_slice(body).ok()? else {
+        return None;
+    };
+    if map.keys().any(|k| !allowed.contains(&k.as_str()))
+        || required.iter().any(|k| !map.contains_key(*k))
+    {
+        return None;
+    }
+    Some(map)
+}
+
+fn assignment_body(body: &[u8], staging: bool) -> Option<(String, u16, u64)> {
+    let keys: &[&str] = if staging {
+        &["slot", "vlan", "seconds"]
+    } else {
+        &["slot", "vlan"]
+    };
+    let map = object(body, keys, keys)?;
+    let slot = map["slot"]
+        .as_str()
+        .filter(|s| assign::GUEST_SLOTS.contains(s))?;
+    let vlan = map["vlan"]
+        .as_u64()
+        .filter(|v| (1..=4094).contains(v))
+        .and_then(|v| u16::try_from(v).ok())?;
+    let seconds = if staging {
+        map["seconds"].as_u64().filter(|s| (30..=300).contains(s))?
+    } else {
+        0
+    };
+    Some((slot.into(), vlan, seconds))
+}
+
+fn answer(result: Result<Value>) -> (u16, Value) {
+    match result {
+        Ok(value) => (200, value),
+        Err(error) => match error.downcast_ref::<assign::Denied>() {
+            Some(assign::Denied(code, message)) => (*code, json!({ "error": message })),
+            None => (409, json!({ "error": error.to_string() })),
+        },
+    }
+}
+
+fn route(data: &[u8], token: &[u8], agent: &dyn Agent) -> (u16, Value) {
     if data.len() > 8192 {
         return (400, json!("invalid request"));
     }
     let mut fields = [httparse::EMPTY_HEADER; 24];
     let mut req = httparse::Request::new(&mut fields);
-    if !matches!(req.parse(data),Ok(httparse::Status::Complete(n)) if n==data.len()) {
+    let Ok(httparse::Status::Complete(head)) = req.parse(data) else {
         return (400, json!("invalid request"));
-    }
+    };
+    let body = &data[head..];
     let mut lengths = req
         .headers
         .iter()
         .filter(|h| h.name.eq_ignore_ascii_case("content-length"));
-    if lengths.next().is_some_and(|h| h.value != b"0")
-        || lengths.next().is_some()
+    let length = match (lengths.next(), lengths.next()) {
+        (None, _) => Some(0),
+        (Some(h), None) => content_length(h.value),
+        _ => None,
+    };
+    if length.is_none_or(|n| n != body.len() || n > MAX_BODY)
+        || (req.method != Some("POST") && !body.is_empty())
         || req
             .headers
             .iter()
@@ -324,18 +457,96 @@ fn route(data: &[u8], token: &[u8], read: impl FnOnce() -> Result<Value>) -> (u1
     if !valid || auth.next().is_some() {
         return (401, json!("unauthorized"));
     }
-    match (req.method, req.path) {
-        (Some("GET"), Some("/v1/capabilities")) => (
-            200,
-            json!({"api":1,"permissions":["inventory:read"],"assignmentMethods":[],"writeSupported":false,"clientDiscovery":true}),
-        ),
-        (Some("GET"), Some("/v1/inventory")) => read()
+    let (Some(method), Some(path)) = (req.method, req.path) else {
+        return (400, json!("invalid request"));
+    };
+    let transaction = path.strip_prefix("/v1/transactions/").and_then(|rest| {
+        let (id, action) = rest
+            .split_once('/')
+            .map_or((rest, None), |(i, a)| (i, Some(a)));
+        let valid = id.strip_prefix("aethon-").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        });
+        valid.then_some((id, action))
+    });
+    let empty = body.is_empty() || object(body, &[], &[]).is_some();
+    match (method, path, transaction) {
+        ("GET", "/v1/capabilities", _) => (200, agent.capabilities()),
+        ("GET", "/v1/inventory", _) => agent
+            .survey()
             .map(|v| (200, v))
             .unwrap_or_else(|_| (503, json!("inventory unavailable"))),
-        (Some("GET"), Some("/v1/clients")) => read()
+        ("GET", "/v1/clients", _) => agent
+            .survey()
             .map(|v| (200, v["wirelessClients"].clone()))
             .unwrap_or_else(|_| (503, json!("client inventory unavailable"))),
+        ("GET", "/v1/assignments", _) => answer(agent.assignments()),
+        ("POST", "/v1/assignments/plan", _) => match assignment_body(body, false) {
+            Some((slot, vlan, _)) => answer(agent.plan(&slot, vlan)),
+            None => (400, json!("expected {\"slot\",\"vlan\"}")),
+        },
+        ("POST", "/v1/assignments/stage", _) => match assignment_body(body, true) {
+            Some((slot, vlan, seconds)) => answer(agent.stage(&slot, vlan, seconds)),
+            None => (
+                400,
+                json!("expected {\"slot\",\"vlan\",\"seconds\":30-300}"),
+            ),
+        },
+        ("POST", "/v1/ssids/rename", _) => {
+            let rename = object(body, &["slot", "ssid"], &["slot", "ssid"]).and_then(|map| {
+                let slot = map["slot"]
+                    .as_str()
+                    .filter(|s| assign::RENAMABLE.contains(s))?;
+                let ssid = map["ssid"].as_str().filter(|s| assign::valid_ssid(s))?;
+                Some((slot.to_owned(), ssid.to_owned()))
+            });
+            match rename {
+                Some((slot, ssid)) => answer(agent.rename(&slot, &ssid)),
+                None => (
+                    400,
+                    json!(format!(
+                        "expected {{\"slot\",\"ssid\"}}: {}",
+                        assign::SSID_RULE
+                    )),
+                ),
+            }
+        }
+        ("GET", _, Some((id, None))) => match agent.transaction(id) {
+            Ok(Some(status)) => (200, status),
+            Ok(None) => (404, json!({"error":"unknown transaction"})),
+            Err(e) => answer(Err(e)),
+        },
+        ("POST", _, Some((id, Some("confirm")))) if empty => answer(agent.confirm(id)),
+        ("POST", _, Some((id, Some("rollback")))) if empty => answer(agent.rollback(id)),
         _ => (404, json!("unknown operation")),
+    }
+}
+
+/// Re-applies confirmed assignments every few seconds, so a reboot or a
+/// firmware wireless restart puts guests back on their VLAN. Logs changes.
+fn reconcile_loop(dir: std::path::PathBuf) {
+    // A reconcile bug must not leave the listener running without it:
+    // exit, and the setup's supervisor restarts the whole agent.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default(info);
+        std::process::exit(70);
+    }));
+    let mut last = String::from(r#"{"assignments":[]}"#);
+    loop {
+        let report = match assign::reconcile(&dir) {
+            Ok(report) => report.to_string(),
+            Err(e) => format!("error: {e}"),
+        };
+        if report != last {
+            // Never panic on a closed log pipe.
+            let _ = writeln!(std::io::stderr(), "aethon: assignments: {report}");
+            last = report;
+        }
+        std::thread::sleep(Duration::from_secs(3));
     }
 }
 
@@ -390,7 +601,7 @@ fn handle(
     sock: TcpStream,
     config: &Arc<ServerConfig>,
     token: &[u8],
-    survey: fn() -> Result<Value>,
+    agent: &dyn Agent,
 ) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(5);
     let mut conn = ServerConnection::new(config.clone())?;
@@ -403,17 +614,27 @@ fn handle(
             Ok(0) | Err(_) => break,
             Ok(n) => data.extend_from_slice(&buf[..n]),
         }
-        if data.windows(4).any(|w| w == b"\r\n\r\n") {
+        if request_length(&data).is_some_and(|n| data.len() >= n) {
             break;
         }
     }
     if data.len() > 8192 {
+        let _ = writeln!(std::io::stderr(), "aethon: dropped an oversized request");
         return Ok(());
     }
-    // Writing gets its own short budget, so a request that used the whole
-    // read deadline still gets an answer.
+    let (code, body) = route(&data, token, agent);
+    // Audit every write attempt; the request line never carries a secret.
+    if data.starts_with(b"POST ") {
+        let line = data.split(|&b| b == b'\r').next().unwrap_or_default();
+        let line: String = String::from_utf8_lossy(&line[..line.len().min(160)])
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let _ = writeln!(std::io::stderr(), "aethon: write {line:?} -> {code} {body}");
+    }
+    // Writing gets its own short budget after the work, so a slow stage or a
+    // request that used the whole read deadline still gets an answer.
     stream.sock.end = Instant::now() + Duration::from_secs(3);
-    let (code, body) = route(&data, token, survey);
     let body = body.to_string();
     write!(stream,"HTTP/1.1 {code} Response\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len())?;
     stream.flush()?;
@@ -436,6 +657,9 @@ pub fn run() -> Result<()> {
     }
     if a.first().is_some_and(|command| command == "setup") {
         return setup::run(&a[1..]);
+    }
+    if a.first().is_some_and(|command| command == "grant") {
+        return assign::grant(&a[1..]);
     }
     if let [command, directory] = a.as_slice() {
         if command == "keygen" {
@@ -468,7 +692,21 @@ pub fn run() -> Result<()> {
         }
     }
     #[cfg(feature = "lab")]
+    if let [command, directory, id] = a.as_slice() {
+        if command == "lab-confirm" {
+            println!("{}", assign::confirm(Path::new(directory), id)?);
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "lab")]
     if let [command, directory, seconds, vlan] = a.as_slice() {
+        if command == "lab-assign" {
+            println!(
+                "{}",
+                trial::lab_assign(Path::new(directory), seconds.parse()?, vlan.parse()?)?
+            );
+            return Ok(());
+        }
         if command == "lab-trial" {
             println!(
                 "{}",
@@ -489,6 +727,23 @@ pub fn run() -> Result<()> {
         [command, directory] if command == "recover-ssid" => {
             return trial::recover(Path::new(directory));
         }
+        [command, directory, flag, slot] if command == "revoke" && flag == "--ssid-name" => {
+            return assign::revoke_rename(Path::new(directory), slot);
+        }
+        [command, directory, slot, vlan] if command == "revoke" => {
+            return assign::revoke(Path::new(directory), slot, vlan.parse()?);
+        }
+        [command, directory, slot] if command == "unassign" => {
+            return assign::unassign(Path::new(directory), slot);
+        }
+        [command, directory] if command == "reconcile" => {
+            println!("{}", assign::reconcile(Path::new(directory))?);
+            return Ok(());
+        }
+        [command, directory] if command == "assignments" => {
+            println!("{}", assign::report(Path::new(directory))?);
+            return Ok(());
+        }
         [command, directory, marker] if command == "trial-watchdog" => {
             return trial::watchdog(Path::new(directory), marker);
         }
@@ -508,7 +763,7 @@ pub fn run() -> Result<()> {
         _ => {}
     }
     if a.len() != 6 || a[0] != "serve" {
-        return Err("usage: aethon self-test | setup [--verifier HEX] [--replace] [--start] [--boot] DIRECTORY CONTROLLER_IP AP_IP[:PORT] | keygen NEW_DIRECTORY | plan-ssid INVENTORY POLICY SLOT VLAN | simulate-ssid INVENTORY POLICY SLOT VLAN | uplink-proof CONTROLLER_IP | trial-ssid STATE_DIR POLICY SLOT VLAN SECONDS | trial-status STATE_DIR | recover-ssid STATE_DIR | serve BIND_IP:PORT CONTROLLER_IP CERT_PEM KEY_PEM TOKEN_SHA256_FILE".into());
+        return Err("usage: aethon self-test | setup [--verifier HEX] [--replace] [--start] [--boot] DIRECTORY CONTROLLER_IP AP_IP[:PORT] | keygen NEW_DIRECTORY | grant DIRECTORY [--uplink IFACE] [--management-vlan ID] SLOT VLAN | grant DIRECTORY --ssid-name SLOT | revoke DIRECTORY SLOT VLAN | revoke DIRECTORY --ssid-name SLOT | unassign DIRECTORY SLOT | assignments DIRECTORY | reconcile DIRECTORY | plan-ssid INVENTORY POLICY SLOT VLAN | simulate-ssid INVENTORY POLICY SLOT VLAN | uplink-proof CONTROLLER_IP | trial-ssid STATE_DIR POLICY SLOT VLAN SECONDS | trial-status STATE_DIR | recover-ssid STATE_DIR | serve BIND_IP:PORT CONTROLLER_IP CERT_PEM KEY_PEM TOKEN_SHA256_FILE".into());
     }
     let bind: SocketAddr = a[1].parse()?;
     let peer: IpAddr = a[2].parse()?;
@@ -540,6 +795,20 @@ pub fn run() -> Result<()> {
             .with_single_cert(certs, PrivateKeyDer::from_pem_file(&a[4])?)?,
     );
     let listener = TcpListener::bind(bind)?;
+    // Assignment state lives beside the token, in the `aethon setup` directory.
+    let dir = Path::new(&a[5])
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let agent = assign::Live {
+        dir: dir.clone(),
+        controller: match peer {
+            IpAddr::V4(address) => Some(address),
+            IpAddr::V6(_) => None,
+        },
+    };
+    std::thread::spawn(move || reconcile_loop(dir));
     loop {
         // Per-connection failures (a reset before accept completes, a bad
         // handshake, descriptor exhaustion) are logged and survived.
@@ -554,7 +823,7 @@ pub fn run() -> Result<()> {
         if from.ip() != peer {
             continue;
         }
-        if let Err(e) = handle(sock, &config, token.as_bytes(), survey) {
+        if let Err(e) = handle(sock, &config, token.as_bytes(), &agent) {
             eprintln!("aethon: connection from {from} failed: {e}");
         }
     }
@@ -563,52 +832,229 @@ pub fn run() -> Result<()> {
 #[cfg(any(test, feature = "fuzzing"))]
 mod fuzzing;
 
+/// An agent with no firmware behind it. `writes` stands for an AP with grants.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) struct Fixture {
+    pub writes: bool,
+    pub called: std::cell::Cell<Option<&'static str>>,
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+impl Fixture {
+    pub fn new(writes: bool) -> Self {
+        Self {
+            writes,
+            called: std::cell::Cell::new(None),
+        }
+    }
+    fn write(&self, name: &'static str) -> Result<Value> {
+        self.called.set(Some(name));
+        if self.writes {
+            Ok(json!({ "fixture": name }))
+        } else {
+            Err(Box::new(assign::Denied(403, "no grants".into())))
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+impl Agent for Fixture {
+    fn survey(&self) -> Result<Value> {
+        self.called.set(Some("survey"));
+        Ok(json!({"wirelessClients":[]}))
+    }
+    fn capabilities(&self) -> Value {
+        json!({"writeSupported":self.writes,"assignmentMethods":if self.writes { json!(["ssid"]) } else { json!([]) }})
+    }
+    fn assignments(&self) -> Result<Value> {
+        self.called.set(Some("assignments"));
+        Ok(json!({"assignments":[]}))
+    }
+    fn plan(&self, _: &str, _: u16) -> Result<Value> {
+        self.write("plan")
+    }
+    fn stage(&self, _: &str, _: u16, _: u64) -> Result<Value> {
+        self.write("stage")
+    }
+    fn transaction(&self, _: &str) -> Result<Option<Value>> {
+        self.called.set(Some("transaction"));
+        Ok(None)
+    }
+    fn confirm(&self, _: &str) -> Result<Value> {
+        self.write("confirm")
+    }
+    fn rollback(&self, _: &str) -> Result<Value> {
+        self.write("rollback")
+    }
+    fn rename(&self, _: &str, _: &str) -> Result<Value> {
+        self.write("rename")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn auth_before_inventory() {
-        assert_eq!(
-            route(
-                b"GET /v1/inventory HTTP/1.1\r\n\r\n",
-                verifier(b"secret").as_bytes(),
-                || panic!()
-            )
-            .0,
-            401
-        );
+    const ID: &str = "aethon-0123456789abcdef0123456789abcdef";
+
+    fn send(request: &str, agent: &Fixture) -> (u16, Value) {
+        route(request.as_bytes(), verifier(b"secret").as_bytes(), agent)
     }
+
+    fn post(path: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn auth_before_anything() {
+        let agent = Fixture::new(true);
+        for request in [
+            "GET /v1/inventory HTTP/1.1\r\n\r\n".to_owned(),
+            "GET /v1/assignments HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n".to_owned(),
+            post(
+                "/v1/assignments/stage",
+                r#"{"slot":"wl0.1","vlan":40,"seconds":60}"#,
+            )
+            .replace("Bearer secret", "Bearer wrong"),
+            post(&format!("/v1/transactions/{ID}/confirm"), "")
+                .replace("Authorization: Bearer secret\r\n", ""),
+        ] {
+            assert_eq!(send(&request, &agent).0, 401, "{request}");
+        }
+        assert_eq!(agent.called.get(), None);
+    }
+
     #[test]
     fn capabilities() {
-        assert_eq!(
-            route(
-                b"GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
-                verifier(b"secret").as_bytes(),
-                || panic!()
-            )
-            .0,
-            200
-        );
+        let request = "GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n";
+        assert_eq!(send(request, &Fixture::new(false)).0, 200);
     }
+
     #[test]
-    fn authenticated_requests_cannot_write() {
+    fn writes_need_grants_and_known_operations() {
         let token = verifier(b"secret");
+        let agent = Fixture::new(false);
         for (method, path) in [
-            ("POST", "/v1/assignments/stage"),
-            ("POST", "/v1/transactions/example/confirm"),
             ("POST", "/v1/grants"),
+            ("POST", "/v1/assignments"),
+            ("DELETE", "/v1/assignments/wl0.1"),
             ("PUT", "/v1/inventory"),
             ("DELETE", "/v1/inventory"),
+            ("POST", "/v1/transactions/aethon-xyz/confirm"),
+            ("POST", "/v1/transactions/../confirm"),
         ] {
             let request =
                 format!("{method} {path} HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n");
             assert_eq!(
-                route(request.as_bytes(), token.as_bytes(), || panic!()).0,
+                route(request.as_bytes(), token.as_bytes(), &agent).0,
                 404,
                 "{method} {path}"
             );
         }
+        let stage = post(
+            "/v1/assignments/stage",
+            r#"{"slot":"wl0.1","vlan":40,"seconds":60}"#,
+        );
+        assert_eq!(send(&stage, &agent).0, 403);
+        assert_eq!(send(&stage, &Fixture::new(true)).0, 200);
     }
+
+    #[test]
+    fn write_bodies_are_typed_and_bounded() {
+        let agent = Fixture::new(true);
+        for body in [
+            r#"{"slot":"wl0.1","vlan":40}"#,
+            r#"{"slot":"wl0.1","vlan":40,"seconds":29}"#,
+            r#"{"slot":"wl0.1","vlan":40,"seconds":301}"#,
+            r#"{"slot":"wl0","vlan":40,"seconds":60}"#,
+            r#"{"slot":"eth0","vlan":40,"seconds":60}"#,
+            r#"{"slot":"wl0.1","vlan":4095,"seconds":60}"#,
+            r#"{"slot":"wl0.1","vlan":"40","seconds":60}"#,
+            r#"{"slot":"wl0.1","vlan":40,"seconds":60,"uplink":"eth1"}"#,
+            r#"["wl0.1",40,60]"#,
+            "not json",
+        ] {
+            let (code, _) = send(&post("/v1/assignments/stage", body), &agent);
+            assert_eq!(code, 400, "{body}");
+        }
+        assert_eq!(agent.called.get(), None);
+        let plan = post("/v1/assignments/plan", r#"{"slot":"wl1.1","vlan":50}"#);
+        assert_eq!(send(&plan, &agent).0, 200);
+        let big = format!(
+            r#"{{"slot":"wl0.1","vlan":40,"seconds":60,"pad":"{}"}}"#,
+            "x".repeat(2000)
+        );
+        assert_eq!(send(&post("/v1/assignments/stage", &big), &agent).0, 400);
+        let confirm = format!("/v1/transactions/{ID}/confirm");
+        assert_eq!(send(&post(&confirm, ""), &agent).0, 200);
+        assert_eq!(send(&post(&confirm, "{}"), &agent).0, 200);
+        assert_eq!(send(&post(&confirm, r#"{"force":true}"#), &agent).0, 404);
+        // Short, long and duplicated framing.
+        let short = post("/v1/assignments/plan", r#"{"slot":"wl1.1","vlan":50}"#)
+            .replace("Length: 26", "Length: 40");
+        assert_eq!(send(&short, &agent).0, 400);
+        let twice = post(&confirm, "").replace(
+            "Content-Length: 0\r\n",
+            "Content-Length: 0\r\nContent-Length: 0\r\n",
+        );
+        assert_eq!(send(&twice, &agent).0, 400);
+        let get_body = format!("GET /v1/transactions/{ID} HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: 2\r\n\r\n{{}}");
+        assert_eq!(send(&get_body, &agent).0, 400);
+        let unknown =
+            format!("GET /v1/transactions/{ID} HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n");
+        assert_eq!(send(&unknown, &agent).0, 404);
+    }
+
+    #[test]
+    fn rename_bodies_are_typed_and_bounded() {
+        let agent = Fixture::new(true);
+        for body in [
+            r#"{"slot":"wl0.1"}"#.to_owned(),
+            r#"{"slot":"eth0","ssid":"Home"}"#.to_owned(),
+            r#"{"slot":"wl0.1","ssid":""}"#.to_owned(),
+            format!(r#"{{"slot":"wl0.1","ssid":"{}"}}"#, "x".repeat(33)),
+            r#"{"slot":"wl0.1","ssid":"line
+break"}"#
+                .to_owned(),
+            r#"{"slot":"wl0.1","ssid":"Home","key":"secret"}"#.to_owned(),
+            r#"{"slot":"wl0.1","ssid":7}"#.to_owned(),
+        ] {
+            assert_eq!(
+                send(&post("/v1/ssids/rename", &body), &agent).0,
+                400,
+                "{body}"
+            );
+        }
+        assert_eq!(agent.called.get(), None);
+        let ok = post(
+            "/v1/ssids/rename",
+            r#"{"slot":"wl0","ssid":"Ripps Café 5G"}"#,
+        );
+        assert_eq!(send(&ok, &agent).0, 200);
+        assert_eq!(send(&ok, &Fixture::new(false)).0, 403);
+        let wide = format!(r#"{{"slot":"wl1.1","ssid":"{}"}}"#, "é".repeat(16));
+        assert_eq!(send(&post("/v1/ssids/rename", &wide), &agent).0, 200);
+    }
+
+    #[test]
+    fn requests_wait_only_for_post_bodies() {
+        assert_eq!(request_length(b"GET / HTTP/1.1\r\n"), None);
+        assert_eq!(
+            request_length(b"GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n"),
+            Some(37)
+        );
+        assert_eq!(
+            request_length(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n"),
+            Some(43)
+        );
+        assert_eq!(
+            request_length(b"POST / HTTP/1.1\r\nContent-Length: 99999\r\n\r\n"),
+            Some(42 + MAX_BODY + 1)
+        );
+    }
+
     #[test]
     fn association_inventory_handles_partial_failure() {
         let observed =

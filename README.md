@@ -1,14 +1,16 @@
 # Aethon
 
-A vendor-neutral, read-only HTTPS management agent for HeliOS on access points
-and routers. The first supported hardware target is the original ASUS RT-AX88U
+A vendor-neutral HTTPS management agent for HeliOS on access points and
+routers. It is read-only unless the owner grants guest SSID to VLAN
+assignments on the AP itself. The first supported hardware target is the original ASUS RT-AX88U
 running Merlin 388 in AP mode, with broader AP and router platform support
 planned.
 
 > **Status: alpha.** Aethon is experimental and intended for testers and
-> contributors, not production networks. The management API is read-only, but
-> the agent runs as root on your router and the local `trial-*` commands change
-> live bridges, VLANs and wireless interfaces. Only run them on hardware you can
+> contributors, not production networks. The agent runs as root on your
+> router. With owner grants, a paired controller can move guest SSIDs between
+> bridges and VLANs, and the local `trial-*` commands change live bridges,
+> VLANs and wireless interfaces. Only run them on hardware you can
 > recover through a console or reset. Do not expose the management port to the
 > internet or to untrusted networks. Expect breaking changes between alphas.
 
@@ -16,7 +18,7 @@ planned.
 
 | Platform | Status |
 | --- | --- |
-| ASUS RT-AX88U (original), Asuswrt-Merlin 388, AP mode | Read-only API and single-uplink guest VLAN trials qualified on one unit |
+| ASUS RT-AX88U (original), Asuswrt-Merlin 388, AP mode | Read-only API and single-uplink guest VLAN trials qualified on one unit; granted guest SSID assignments in alpha |
 | Other Merlin 388 models | Untested. Router profiles welcome (see below) |
 | OpenWrt | Binary boots in an ARM64 OpenWrt VM; no backend yet |
 | Stock ASUS 388 firmware | Untested |
@@ -76,6 +78,13 @@ for per-target qualification and local build instructions.
     aethon self-test
     aethon setup [--verifier HEX] [--replace] [--start] [--boot] DIRECTORY CONTROLLER_IP AP_IP[:PORT]
     aethon keygen NEW_DIRECTORY
+    aethon grant DIRECTORY [--uplink IFACE] [--management-vlan ID] SLOT VLAN
+    aethon grant DIRECTORY --ssid-name SLOT
+    aethon revoke DIRECTORY SLOT VLAN
+    aethon revoke DIRECTORY --ssid-name SLOT
+    aethon unassign DIRECTORY SLOT
+    aethon assignments DIRECTORY
+    aethon reconcile DIRECTORY
     aethon serve BIND_IP:PORT CONTROLLER_IP CERT_PEM KEY_PEM TOKEN_SHA256_FILE
 
 Self-test reads the local firmware inventory. Serve accepts TLS on the
@@ -83,6 +92,13 @@ specified management address and checks the controller source IP. Both
 GET /v1/capabilities and GET /v1/inventory require an Authorization header
 with a Bearer token. Inventory checks AP mode and the 388 firmware family,
 then reports model, revision, and interface lists.
+
+`grant` lets the paired controller stage and confirm one exact guest slot to
+VLAN mapping over HTTPS, or rename one Wi-Fi network; nothing over HTTP can
+change grants. Confirmed
+assignments are re-applied after reboots and wireless restarts. See
+[guest SSID assignments](docs/management-api.md#guest-ssid-assignments-alpha)
+for the API, the lifecycle and what is still open.
 
 For a fully manual pairing, run `aethon keygen NEW_DIRECTORY` on the controller.
 It generates a random 256-bit hex bearer token and its verifier in private
@@ -121,7 +137,7 @@ See [router profiling instructions](docs/router-profiles.md) for the read-only
 collector and the checksum-verified download command.
 
 See [AX88U qualification](docs/ax88u-qualification.md) before any authorized
-hardware trial. Remote writes remain disabled.
+hardware trial. Remote writes need owner grants and are alpha.
 
 ## Security and continuous integration
 

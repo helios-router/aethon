@@ -10,7 +10,7 @@ localhost, synthetic data, or a no-NIC VM. No job requires access to an actual A
 | Workflow | Coverage |
 | --- | --- |
 | CI / rust | Pinned Rust 1.98.1, formatting, Clippy (warnings are errors), locked default and all-feature tests, release build, Python guard tests, genuine TCP/TLS integration |
-| CI / namespace | Actual typed VLAN executor in a fresh network and mount namespace, VLANs 40 and 50 independently; bidirectional frames, DHCP, ARP, IPv6, broadcast isolation, watchdog and recovery |
+| CI / namespace | Actual typed VLAN executor in a fresh network and mount namespace, VLANs 40 and 50 independently; bidirectional frames, DHCP, ARP, IPv6, broadcast isolation, watchdog and recovery; granted assignment stage, confirm, reconcile after simulated wireless restart and reboot, foreign-owner refusal and unassign |
 | CI / router | Static aarch64, armv7 soft-float, armv7 hard-float, x86_64 musl; ELF/ABI verification, checksum and QEMU user-mode smoke, production lab-command refusal; ARM64 also boots pinned OpenWrt 24.10.2 without a NIC |
 | CodeQL | Rust, Python and GitHub Actions, security-and-quality queries |
 | Security | RustSec advisory audit (including warnings), zizmor, actionlint, ShellCheck errors |
@@ -48,7 +48,8 @@ The fuzz-only library entry point is behind the `fuzzing` feature and uses the
 same locked dependencies as production. No AP calls, network access, or
 filesystem writes occur in the fuzz target. It exercises:
 
-- Raw HTTP framing, bearer authorization, read-only endpoint routing;
+- Raw HTTP framing, bearer authorization, endpoint routing, and that writes
+  reach the agent only with valid framing and auth, and succeed only with grants;
 - Valid-token generated requests with mutated paths and headers;
 - Wireless association and kernel VLAN text parsing;
 - Untrusted policy/inventory JSON, guest-only planner invariants and simulated
